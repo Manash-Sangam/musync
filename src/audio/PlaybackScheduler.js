@@ -20,14 +20,10 @@ class PlaybackScheduler {
   }
 
   /**
-   * High-precision monotonic timer.
-   * Anchors performance.now() sub-millisecond precision to Date.now().
+   * Return absolute Unix Epoch millisecond timestamp using Date.now().
    * @returns {number} Timestamp in milliseconds
    */
   getPreciseTime() {
-    if (typeof performance !== 'undefined' && performance.now) {
-      return Date.now() + (performance.now() % 1);
-    }
     return Date.now();
   }
 
@@ -49,29 +45,47 @@ class PlaybackScheduler {
 
     this.syncSamples.push({ t1, t2, t4, t3, rtt, offset, timestamp: this.getPreciseTime() });
     
-    // Maintain sliding window bounds
-    if (this.syncSamples.length > this.maxSyncSamples) {
+    // Maintain sliding window bounds (last 15 samples)
+    if (this.syncSamples.length > 15) {
       this.syncSamples.shift();
     }
 
-    // MINIMUM-RTT FILTER
-    let minRttSample = this.syncSamples[0];
-    for (let i = 1; i < this.syncSamples.length; i++) {
-      if (this.syncSamples[i].rtt < minRttSample.rtt) {
-        minRttSample = this.syncSamples[i];
-      }
+    // Find the minimum RTT in the current window
+    const minRtt = Math.min(...this.syncSamples.map(s => s.rtt));
+
+    // Outlier Elimination: Discard samples where RTT > minRTT + 2ms
+    const survivingSamples = this.syncSamples.filter(s => s.rtt <= minRtt + 2);
+    
+    let activeOffset = offset;
+    let activeRtt = rtt;
+
+    if (survivingSamples.length > 0) {
+      const avgOffset = survivingSamples.reduce((sum, s) => sum + s.offset, 0) / survivingSamples.length;
+      const avgRtt = survivingSamples.reduce((sum, s) => sum + s.rtt, 0) / survivingSamples.length;
+      
+      activeOffset = avgOffset;
+      activeRtt = avgRtt;
     }
 
-    this.rtt = minRttSample.rtt;
-    this.offset = minRttSample.offset;
+    // Apply 95% EMA calculation ONLY to incoming packets that pass the filter
+    if (rtt <= minRtt + 2) {
+      if (this.offset === 0 && this.syncSamples.length === 1) {
+        this.offset = activeOffset;
+      } else {
+        this.offset = (this.offset * 0.95) + (activeOffset * 0.05);
+      }
+      this.rtt = (this.rtt === 0) ? activeRtt : (this.rtt * 0.95) + (activeRtt * 0.05);
+    } else {
+      console.log(`[PTP Sync] Discarded outlier sample: RTT=${rtt.toFixed(2)}ms (minRTT=${minRtt.toFixed(2)}ms)`);
+    }
 
-    // Calculate RTT average for Jitter determination
-    const avgRtt = this.syncSamples.reduce((sum, s) => sum + s.rtt, 0) / this.syncSamples.length;
-    
-    // Jitter = Average absolute deviation from the mean RTT
-    this.jitter = this.syncSamples.reduce((acc, s) => acc + Math.abs(s.rtt - avgRtt), 0) / this.syncSamples.length;
+    // Calculate Standard Deviation of offset samples for visual jitter feedback
+    const n = this.syncSamples.length;
+    const meanOffset = this.syncSamples.reduce((sum, s) => sum + s.offset, 0) / n;
+    const variance = this.syncSamples.reduce((sum, s) => sum + Math.pow(s.offset - meanOffset, 2), 0) / n;
+    this.jitter = Math.sqrt(variance);
 
-    console.log(`[PTP Sync] RTT: ${this.rtt.toFixed(2)}ms, Offset: ${this.offset.toFixed(2)}ms, Jitter: ${this.jitter.toFixed(2)}ms`);
+    console.log(`[PTP Sync] Filtered RTT: ${this.rtt.toFixed(2)}ms, Filtered Offset (EMA): ${this.offset.toFixed(2)}ms, Jitter: ${this.jitter.toFixed(2)}ms`);
     
     return {
       rtt: this.rtt,

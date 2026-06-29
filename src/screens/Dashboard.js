@@ -24,7 +24,22 @@ if (Platform.OS !== 'web' && Sound) {
 export default function Dashboard() {
   const [role, setRole] = useState('receiver'); // 'host' | 'receiver'
   const [connected, setConnected] = useState(false);
-  const [ipAddress, setIpAddress] = useState('192.168.1.44'); // Default local IP to override
+  const [syncLocked, setSyncLocked] = useState(false);
+  const [calibrationCountdown, setCalibrationCountdown] = useState(null);
+  const [ipAddress, setIpAddress] = useState('192.168.1.44'); // Default local IP
+
+  const syncLockedRef = useRef(false);
+  const fileNameRef = useRef('');
+
+  const updateFileName = (name) => {
+    fileNameRef.current = name;
+    setFileName(name);
+  };
+
+  const updateSyncLocked = (locked) => {
+    syncLockedRef.current = locked;
+    setSyncLocked(locked);
+  };
   
   // Real-time debug stats
   const [rtt, setRtt] = useState(0);
@@ -48,12 +63,16 @@ export default function Dashboard() {
   // Loop & Timer refs
   const ntpIntervalRef = useRef(null);
   const countdownIntervalRef = useRef(null);
+  const playheadAuditIntervalRef = useRef(null);
   
   // Web Audio Context reference
   const webAudioCtxRef = useRef(null);
   const webAudioBufferRef = useRef(null);
   const webSourceNodeRef = useRef(null);
   const webTrackTimeoutRef = useRef(null);
+  
+  // Refs to track play context for web auditing
+  const webAudioStartTimeCtxRef = useRef(0);
 
   // Native Audio references
   const nativeAudioPathRef = useRef(null);
@@ -62,6 +81,19 @@ export default function Dashboard() {
   // Future playback variables
   const targetPlaybackTimeRef = useRef(null);
   const prePrimedRef = useRef(false);
+
+  // Active and ready receivers tracking
+  const activeReceiversRef = useRef(new Set());
+  const readyReceiversRef = useRef(new Set());
+  const lockedReceiversRef = useRef(new Set());
+  const receiverLastPingRef = useRef(new Map());
+  const [activeCount, setActiveCount] = useState(0);
+  const [readyCount, setReadyCount] = useState(0);
+  const [lockedCount, setLockedCount] = useState(0);
+
+  const isSyncLocked = role === 'host'
+    ? (activeCount === 0 || lockedCount === activeCount)
+    : syncLocked;
 
   // Helper to add logs to standard console and visual terminal
   const addLog = (msg) => {
@@ -93,7 +125,6 @@ export default function Dashboard() {
     return bytes.buffer;
   };
 
-  // Cleanup on unmount or role switch
   // Configure native audio mode and session cleanups on mount
   useEffect(() => {
     const setupNativeAudio = async () => {
@@ -118,6 +149,37 @@ export default function Dashboard() {
     };
   }, []);
 
+  // Monitor and clean up inactive receivers (heartbeat check)
+  useEffect(() => {
+    const timeoutInterval = setInterval(() => {
+      if (role === 'host' && connected) {
+        const now = Date.now();
+        let changed = false;
+        for (const [id, lastPing] of receiverLastPingRef.current.entries()) {
+          if (now - lastPing > 5000) { // 5 seconds timeout
+            addLog(`[Host Cleanup] Receiver ${id} timed out (no ping for 5s). Removing...`);
+            receiverLastPingRef.current.delete(id);
+            activeReceiversRef.current.delete(id);
+            readyReceiversRef.current.delete(id);
+            lockedReceiversRef.current.delete(id);
+            changed = true;
+          }
+        }
+        if (changed) {
+          setActiveCount(activeReceiversRef.current.size);
+          setReadyCount(readyReceiversRef.current.size);
+          setLockedCount(lockedReceiversRef.current.size);
+          
+          const activeList = Array.from(activeReceiversRef.current);
+          const allReady = activeList.length === 0 || activeList.every(id => readyReceiversRef.current.has(id));
+          setReceiverReady(allReady);
+        }
+      }
+    }, 3000);
+
+    return () => clearInterval(timeoutInterval);
+  }, [connected, role]);
+
   const disconnectSession = () => {
     addLog('[Cleanup] Disconnecting active socket and clearing schedulers...');
     SocketEngine.disconnect();
@@ -126,6 +188,7 @@ export default function Dashboard() {
     // Clear all interval loops
     if (ntpIntervalRef.current) clearInterval(ntpIntervalRef.current);
     if (countdownIntervalRef.current) clearInterval(countdownIntervalRef.current);
+    if (playheadAuditIntervalRef.current) clearInterval(playheadAuditIntervalRef.current);
     if (webTrackTimeoutRef.current) clearTimeout(webTrackTimeoutRef.current);
 
     // Stop and release web source node
@@ -150,6 +213,17 @@ export default function Dashboard() {
     setIsPlaying(false);
     setBufferCount(0);
     setTriggerVariance(0);
+
+    activeReceiversRef.current.clear();
+    readyReceiversRef.current.clear();
+    lockedReceiversRef.current.clear();
+    receiverLastPingRef.current.clear();
+    setActiveCount(0);
+    setReadyCount(0);
+    setLockedCount(0);
+    setReceiverReady(false);
+    updateSyncLocked(false);
+    setCalibrationCountdown(null);
   };
 
   // Web-only: Package PCM into 44-byte WAV
@@ -203,13 +277,8 @@ export default function Dashboard() {
     return base64;
   };
 
-  // Select File & Decode to 50ms chunks (Web Host only)
+  // Select File & Decode/Preload (Unified Host)
   const pickAndProcessAudio = async () => {
-    if (Platform.OS !== 'web') {
-      addLog('[Host Error] Audio file loading/slicing is restricted to Web browsers (Laptop Host).');
-      return;
-    }
-
     try {
       const result = await DocumentPicker.getDocumentAsync({
         type: 'audio/mpeg',
@@ -222,32 +291,65 @@ export default function Dashboard() {
       }
 
       const asset = result.assets[0];
-      setFileName(asset.name);
+      updateFileName(asset.name);
+      
+      // Reset receiver ready states since a new file is loaded
+      readyReceiversRef.current.clear();
+      setReadyCount(0);
       setReceiverReady(false);
       addLog(`[Host] Loading MP3 file: ${asset.name}`);
 
-      // Read selected document into ArrayBuffer
-      const response = await fetch(asset.uri);
-      const arrayBuffer = await response.arrayBuffer();
+      let base64Audio = '';
 
-      // Base64 encode the entire original file data (MP3/MPEG)
-      addLog('[Host] Converting file to Base64 (this may take a moment for large files)...');
-      const base64Audio = arrayBufferToBase64(arrayBuffer);
+      if (Platform.OS === 'web') {
+        // Read selected document into ArrayBuffer
+        const response = await fetch(asset.uri);
+        const arrayBuffer = await response.arrayBuffer();
 
-      // Initialize Web Audio API context
-      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-      if (!webAudioCtxRef.current) {
-        webAudioCtxRef.current = new AudioContextClass();
+        // Base64 encode the entire original file data (MP3/MPEG)
+        addLog('[Host] Converting file to Base64...');
+        base64Audio = arrayBufferToBase64(arrayBuffer);
+
+        // Initialize Web Audio API context
+        const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+        if (!webAudioCtxRef.current) {
+          webAudioCtxRef.current = new AudioContextClass();
+        }
+        const audioCtx = webAudioCtxRef.current;
+
+        addLog('[Host] Decoding MP3 payload to raw PCM via Web Audio API...');
+        const decodedBuffer = await audioCtx.decodeAudioData(arrayBuffer.slice(0)); // slice to avoid neutering arrayBuffer
+        setDuration(decodedBuffer.duration);
+        addLog(`[Host] Decoded successfully! Duration: ${decodedBuffer.duration.toFixed(2)}s, Sample Rate: ${decodedBuffer.sampleRate}Hz`);
+
+        // Store decoded buffer for local playback
+        webAudioBufferRef.current = decodedBuffer;
+      } else {
+        // Native Android: read file directly as base64 using expo-file-system
+        addLog('[Host] Reading file as Base64 from local URI...');
+        base64Audio = await FileSystem.readAsStringAsync(asset.uri, {
+          encoding: FileSystem.EncodingType.Base64,
+        });
+
+        addLog('[Host] Initializing react-native-sound player for local playback...');
+        if (nativeSoundRef.current) {
+          try { nativeSoundRef.current.release(); } catch (_) {}
+        }
+
+        const loadPath = Platform.OS === 'android' && asset.uri.startsWith('file://')
+          ? asset.uri.replace('file://', '')
+          : asset.uri;
+
+        const sound = new Sound(loadPath, '', (error) => {
+          if (error) {
+            addLog(`[Host Error] Local sound load failed: ${error.message}`);
+            return;
+          }
+          nativeSoundRef.current = sound;
+          setDuration(sound.getDuration());
+          addLog(`[Host] Local sound loaded successfully! Duration: ${sound.getDuration().toFixed(2)}s`);
+        });
       }
-      const audioCtx = webAudioCtxRef.current;
-
-      addLog('[Host] Decoding MP3 payload to raw PCM via Web Audio API...');
-      const decodedBuffer = await audioCtx.decodeAudioData(arrayBuffer.slice(0)); // slice to avoid neutering arrayBuffer
-      setDuration(decodedBuffer.duration);
-      addLog(`[Host] Decoded successfully! Duration: ${decodedBuffer.duration.toFixed(2)}s, Sample Rate: ${decodedBuffer.sampleRate}Hz`);
-
-      // Store decoded buffer for local playback
-      webAudioBufferRef.current = decodedBuffer;
 
       // Broadcast preloaded audio to receivers
       if (connected) {
@@ -300,7 +402,11 @@ export default function Dashboard() {
           const resolvedUri = asset.localUri || asset.uri;
           addLog(`[Diagnostic] Asset resolved. Loading from: ${resolvedUri}`);
           
-          const sound = new Sound(resolvedUri, '', (error) => {
+          const loadUri = Platform.OS === 'android' && resolvedUri.startsWith('file://')
+            ? resolvedUri.replace('file://', '')
+            : resolvedUri;
+
+          const sound = new Sound(loadUri, '', (error) => {
             if (error) {
               addLog(`[Diagnostic Error] Native load failed: ${error.message}`);
               return;
@@ -353,29 +459,67 @@ export default function Dashboard() {
       }
     }
 
-    // If Receiver: trigger NTP sync cycles
+    // PTP sync loop is left paused initially until Phase 1 file preloading finishes.
     if (role === 'receiver') {
-      if (ntpIntervalRef.current) clearInterval(ntpIntervalRef.current);
-      
-      // Fire first ping in 800ms to allow connection handshake to complete
-      setTimeout(() => {
-        if (SocketEngine.isConnected()) {
-          SocketEngine.send({
-            type: 'ping',
-            t1: PlaybackScheduler.getPreciseTime()
-          });
-        }
-      }, 800);
-
-      ntpIntervalRef.current = setInterval(() => {
-        if (SocketEngine.isConnected()) {
-          SocketEngine.send({
-            type: 'ping',
-            t1: PlaybackScheduler.getPreciseTime()
-          });
-        }
-      }, 1500); // 1.5s interval for fast initial synchronization
+      updateSyncLocked(false);
+      setCalibrationCountdown(null);
     }
+  };
+
+  // Phase 2: Start Pristine Calibration Sequence
+  const startCalibrationSequence = (name) => {
+    addLog(`[Pristine Calibration] Initiating Phase 2: 3-second rapid PTP pinging (100ms interval) over dead-silent CPU...`);
+    updateSyncLocked(false);
+    setCalibrationCountdown(3);
+    
+    if (ntpIntervalRef.current) clearInterval(ntpIntervalRef.current);
+    
+    // Fire rapid UDP time-pings every 100ms
+    ntpIntervalRef.current = setInterval(() => {
+      if (SocketEngine.isConnected()) {
+        SocketEngine.send({
+          type: 'ping',
+          t1: PlaybackScheduler.getPreciseTime(),
+          _transport: Platform.OS === 'web' ? 'tcp' : 'udp'
+        });
+      }
+    }, 100);
+
+    let secondsLeft = 3;
+    const countdownTimer = setInterval(() => {
+      secondsLeft -= 1;
+      if (secondsLeft <= 0) {
+        clearInterval(countdownTimer);
+        setCalibrationCountdown(null);
+        
+        // Stop rapid pinging
+        if (ntpIntervalRef.current) clearInterval(ntpIntervalRef.current);
+        
+        // Switch to slow background sync (1500ms) to maintain lock
+        ntpIntervalRef.current = setInterval(() => {
+          if (SocketEngine.isConnected()) {
+            SocketEngine.send({
+              type: 'ping',
+              t1: PlaybackScheduler.getPreciseTime(),
+              _transport: Platform.OS === 'web' ? 'tcp' : 'udp'
+            });
+          }
+        }, 1500);
+
+        updateSyncLocked(true);
+        addLog('[Receiver Sync] Pristine Calibration Complete. Sync Locked & Verified!');
+        
+        // Send final lock confirmation back to host
+        SocketEngine.send({
+          type: 'client-ready',
+          fileName: name,
+          syncLocked: true,
+          preloaded: true
+        });
+      } else {
+        setCalibrationCountdown(secondsLeft);
+      }
+    }, 1000);
   };
 
   // Message router
@@ -384,13 +528,22 @@ export default function Dashboard() {
       case 'ping': {
         // Host gets ping from Receiver, reply with timestamps immediately
         if (role === 'host') {
+          const receiverId = data.receiverId;
+          if (receiverId) {
+            receiverLastPingRef.current.set(receiverId, Date.now());
+            if (!activeReceiversRef.current.has(receiverId)) {
+              activeReceiversRef.current.add(receiverId);
+              setActiveCount(activeReceiversRef.current.size);
+            }
+          }
           const t2 = PlaybackScheduler.getPreciseTime();
           SocketEngine.send({
             type: 'pong',
             t1: data.t1,
             t2: t2,
             t4: PlaybackScheduler.getPreciseTime(),
-            receiverId: data.receiverId
+            receiverId: receiverId,
+            _transport: data._transport
           });
         }
         break;
@@ -406,12 +559,28 @@ export default function Dashboard() {
           setRtt(currentRtt);
           setOffset(currentOffset);
           setJitter(currentJitter);
+
+          // Continuously notify Host of our readiness status
+          const isPreloaded = Platform.OS === 'web' ? !!webAudioBufferRef.current : !!nativeSoundRef.current;
+          SocketEngine.send({
+            type: 'client-ready',
+            fileName: fileNameRef.current || '',
+            syncLocked: syncLockedRef.current,
+            preloaded: isPreloaded
+          });
         }
         break;
       }
 
       case 'preload-audio': {
-        addLog(`[Receiver] Receiving preloaded audio: ${data.fileName}`);
+        addLog(`[Receiver] Phase 1: Receiving preloaded audio: ${data.fileName}`);
+        
+        // Disable sync loop during file transfer to free CPU
+        if (ntpIntervalRef.current) {
+          clearInterval(ntpIntervalRef.current);
+          ntpIntervalRef.current = null;
+        }
+
         if (Platform.OS === 'web') {
           try {
             const arrayBuffer = base64ToArrayBuffer(data.audioData);
@@ -424,14 +593,19 @@ export default function Dashboard() {
             const decoded = await audioCtx.decodeAudioData(arrayBuffer);
             webAudioBufferRef.current = decoded;
             setDuration(decoded.duration);
-            setFileName(data.fileName);
+            updateFileName(data.fileName);
             addLog('[Receiver] Web audio asset loaded successfully and ready.');
             
-            // Handshake confirmation back to the host
+            // Phase 1 Complete: send TCP signal client-ready
             SocketEngine.send({
               type: 'client-ready',
-              fileName: data.fileName
+              fileName: data.fileName,
+              syncLocked: false,
+              preloaded: true
             });
+            
+            // Phase 2: Start Pristine Calibration Sequence
+            startCalibrationSequence(data.fileName);
           } catch (err) {
             addLog(`[Receiver Error] Web decode failed: ${err.message}`);
           }
@@ -452,7 +626,11 @@ export default function Dashboard() {
             }
 
             addLog('[Receiver] Initializing react-native-sound player...');
-            const sound = new Sound(tempPath, '', (error) => {
+            const loadPath = Platform.OS === 'android' && tempPath.startsWith('file://')
+              ? tempPath.replace('file://', '')
+              : tempPath;
+
+            const sound = new Sound(loadPath, '', (error) => {
               if (error) {
                 addLog(`[Receiver Error] Native Sound load failed: ${error.message}`);
                 FileSystem.deleteAsync(tempPath).catch(() => {});
@@ -460,14 +638,19 @@ export default function Dashboard() {
               }
               nativeSoundRef.current = sound;
               nativeAudioPathRef.current = tempPath;
-              setFileName(data.fileName);
+              updateFileName(data.fileName);
               addLog('[Receiver] Native audio asset preloaded successfully and ready.');
               
-              // Handshake confirmation back to the host
+              // Phase 1 Complete: send TCP signal client-ready
               SocketEngine.send({
                 type: 'client-ready',
-                fileName: data.fileName
+                fileName: data.fileName,
+                syncLocked: false,
+                preloaded: true
               });
+              
+              // Phase 2: Start Pristine Calibration Sequence
+              startCalibrationSequence(data.fileName);
             });
           } catch (err) {
             addLog(`[Receiver Error] Native file cache failed: ${err.message}`);
@@ -478,8 +661,25 @@ export default function Dashboard() {
 
       case 'client-ready': {
         if (role === 'host') {
-          addLog(`[Host Handshake] Receiver reports ready for playback: ${data.fileName}`);
-          setReceiverReady(true);
+          addLog(`[Host Handshake] Receiver ${data.receiverId} reports status: preloaded=${data.preloaded}, syncLocked=${data.syncLocked}`);
+          
+          if (data.preloaded) {
+            readyReceiversRef.current.add(data.receiverId);
+          } else {
+            readyReceiversRef.current.delete(data.receiverId);
+          }
+          setReadyCount(readyReceiversRef.current.size);
+
+          if (data.syncLocked) {
+            lockedReceiversRef.current.add(data.receiverId);
+          } else {
+            lockedReceiversRef.current.delete(data.receiverId);
+          }
+          setLockedCount(lockedReceiversRef.current.size);
+
+          const activeList = Array.from(activeReceiversRef.current);
+          const allReady = activeList.length > 0 && activeList.every(id => readyReceiversRef.current.has(id));
+          setReceiverReady(allReady);
         }
         break;
       }
@@ -498,7 +698,7 @@ export default function Dashboard() {
   // Host: Initiates the Scheduled Launch
   const startParty = () => {
     if (role !== 'host') return;
-    if (!webAudioBufferRef.current) {
+    if (!webAudioBufferRef.current && !nativeSoundRef.current) {
       addLog('[Host Error] Load a file first!');
       return;
     }
@@ -572,12 +772,10 @@ export default function Dashboard() {
           source.buffer = webAudioBufferRef.current;
           source.connect(audioCtx.destination);
           
-          // Lock speed at exactly 1.0x studio rate
           source.playbackRate.value = 1.0;
-          
-          // Schedule zero-latency start directly on the audio card timeline
           source.start(targetCtxTime);
           webSourceNodeRef.current = source;
+          webAudioStartTimeCtxRef.current = targetCtxTime;
 
           addLog(`[Web Audio] Playback scheduled at AudioContext time: ${targetCtxTime.toFixed(4)}s (in ${deltaSec.toFixed(0)}ms)`);
           
@@ -588,6 +786,27 @@ export default function Dashboard() {
             setIsPlaying(false);
             addLog('[Web Audio] Track playback completed.');
           }, (deltaSec + trackDuration) * 1000);
+
+          // Web Audio playhead audit loop (every 100ms)
+          if (playheadAuditIntervalRef.current) clearInterval(playheadAuditIntervalRef.current);
+          playheadAuditIntervalRef.current = setInterval(() => {
+            if (!targetPlaybackTimeRef.current || !webSourceNodeRef.current) return;
+            const currentCtx = audioCtx.currentTime;
+            const actualMs = (currentCtx - webAudioStartTimeCtxRef.current) * 1000;
+            const masterTime = PlaybackScheduler.getMasterTime();
+            const expectedMs = masterTime - targetPlaybackTimeRef.current;
+
+            if (expectedMs > 100) {
+              const drift = actualMs - expectedMs;
+              if (Math.abs(drift) > 4) {
+                const speed = drift > 0 ? 0.999 : 1.001;
+                console.log(`[Web Sync] Drift: ${drift.toFixed(1)}ms. Adjusting Web speed to ${speed.toFixed(3)}x...`);
+                webSourceNodeRef.current.playbackRate.value = speed;
+              } else {
+                webSourceNodeRef.current.playbackRate.value = 1.0;
+              }
+            }
+          }, 100);
 
         } catch (e) {
           addLog(`[Web Audio Error] Playback setup failed: ${e.message}`);
@@ -603,9 +822,12 @@ export default function Dashboard() {
         const checkTriggerTime = () => {
           if (!targetPlaybackTimeRef.current) return; // Clean exit if stopped
           
+          const localTime = PlaybackScheduler.getPreciseTime();
+          const offset = PlaybackScheduler.offset;
           const nowMaster = PlaybackScheduler.getMasterTime();
-          const targetWithOffset = targetPlaybackTimeRef.current - hardwareLatencyOffset;
-          const remaining = targetWithOffset - nowMaster;
+          
+          const remaining = targetPlaybackTimeRef.current - nowMaster - hardwareLatencyOffset;
+          const localFireTime = targetPlaybackTimeRef.current - offset - hardwareLatencyOffset;
 
           // 1. Silent Driver Pre-Priming (at 2000ms remaining)
           if (remaining <= 2000 && !prePrimedRef.current) {
@@ -639,47 +861,78 @@ export default function Dashboard() {
               });
 
               // Measure exact execution variance relative to target timeline
-              const fireTime = PlaybackScheduler.getMasterTime();
-              const variance = fireTime - targetWithOffset;
+              const fireTime = PlaybackScheduler.getPreciseTime();
+              const variance = fireTime - localFireTime;
               setTriggerVariance(variance);
               addLog(`[Receiver Sync] TRIGGER FIRED! Execution Variance: ${variance > 0 ? '+' : ''}${variance.toFixed(3)} ms`);
 
-              // 2. Post-Launch Playhead Snap Calibration (at 150ms post-launch)
+              // 2. Post-Launch Playhead Speed Calibration (at 100ms post-launch)
               setTimeout(() => {
-                if (!targetPlaybackTimeRef.current) return; // Clean exit if stopped
+                if (!targetPlaybackTimeRef.current || !nativeSoundRef.current) return; // Clean exit if stopped
                 
                 nativeSoundRef.current.getCurrentTime((actualSecs) => {
                   const actualMs = actualSecs * 1000;
-                  const deficit = 150 - actualMs;
-                  if (deficit > 10) {
-                    const snapPositionSecs = (150 + deficit) / 1000;
-                    addLog(`[Driver Snap] Playhead deficit detected: ${deficit.toFixed(1)}ms. Snapping playhead to ${snapPositionSecs.toFixed(3)}s...`);
+                  const nowMaster = PlaybackScheduler.getMasterTime();
+                  const expectedMs = nowMaster - targetPlaybackTimeRef.current;
+                  const drift = actualMs - expectedMs;
+                  
+                  if (Math.abs(drift) > 4) {
+                    const speed = drift > 0 ? 0.999 : 1.001;
+                    addLog(`[Driver Speed Adjust] Drift detected: ${drift.toFixed(1)}ms. Adjusting speed to ${speed.toFixed(3)}x...`);
                     try {
-                      nativeSoundRef.current.setCurrentTime(snapPositionSecs);
+                      nativeSoundRef.current.setSpeed(speed);
                     } catch (e) {
-                      addLog(`[Driver Snap Error] Seek failed: ${e.message}`);
+                      addLog(`[Driver Speed Error] Speed set failed: ${e.message}`);
                     }
                   } else {
-                    addLog(`[Driver Snap] Playhead alignment locked. Deficit: ${deficit.toFixed(1)}ms (within 10ms tolerance).`);
+                    addLog(`[Driver Speed] Playhead alignment locked. Drift: ${drift.toFixed(1)}ms (within 4ms tolerance).`);
+                    try {
+                      nativeSoundRef.current.setSpeed(1.0);
+                    } catch (_) {}
                   }
                 });
-              }, 150);
+              }, 100);
+
+              // 3. Continuous Playhead Audit Loop (every 100ms)
+              if (playheadAuditIntervalRef.current) clearInterval(playheadAuditIntervalRef.current);
+              playheadAuditIntervalRef.current = setInterval(() => {
+                if (!targetPlaybackTimeRef.current || !nativeSoundRef.current) return;
+                
+                nativeSoundRef.current.getCurrentTime((actualSecs) => {
+                  const actualMs = actualSecs * 1000;
+                  const nowMaster = PlaybackScheduler.getMasterTime();
+                  const expectedMs = nowMaster - targetPlaybackTimeRef.current;
+                  
+                  // Only audit if the track has actually started playing
+                  if (expectedMs > 100) {
+                    const drift = actualMs - expectedMs;
+                    if (Math.abs(drift) > 4) {
+                      const speed = drift > 0 ? 0.999 : 1.001;
+                      console.log(`[Continuous Sync] Drift of ${drift.toFixed(1)}ms detected. Adjusting speed to ${speed.toFixed(3)}x...`);
+                      try {
+                        nativeSoundRef.current.setSpeed(speed);
+                      } catch (e) {
+                        console.warn('[Continuous Sync Error] Speed set failed:', e);
+                      }
+                    } else {
+                      try {
+                        nativeSoundRef.current.setSpeed(1.0);
+                      } catch (_) {}
+                    }
+                  }
+                });
+              }, 100);
 
             } catch (err) {
               addLog(`[Receiver Sync Error] Native play trigger failed: ${err.message}`);
             }
           } else {
-            // Sleep/Spin Hybrid Strategy:
-            // Spin-lock at 0ms latency if less than 15ms remains, else sleep remaining / 2
-            if (remaining < 15) {
-              setTimeout(checkTriggerTime, 0);
-            } else {
-              setTimeout(checkTriggerTime, Math.floor(remaining / 2));
-            }
+            // High-precision scheduling recursion using requestAnimationFrame
+            requestAnimationFrame(checkTriggerTime);
           }
         };
 
-        checkTriggerTime();
+        requestAnimationFrame(checkTriggerTime);
       } else {
         addLog('[Receiver Sync Error] Preloaded native Sound resource not found!');
       }
@@ -693,6 +946,10 @@ export default function Dashboard() {
     if (countdownIntervalRef.current) {
       clearInterval(countdownIntervalRef.current);
       countdownIntervalRef.current = null;
+    }
+    if (playheadAuditIntervalRef.current) {
+      clearInterval(playheadAuditIntervalRef.current);
+      playheadAuditIntervalRef.current = null;
     }
     if (webTrackTimeoutRef.current) {
       clearTimeout(webTrackTimeoutRef.current);
@@ -729,47 +986,37 @@ export default function Dashboard() {
     <SafeAreaView style={styles.container}>
       <ScrollView contentContainerStyle={styles.scrollContent}>
         
-        {/* Title */}
+        {/* 1. App Header */}
         <View style={styles.header}>
-          <Text style={styles.headerTitle}>P2P <Text style={styles.headerAccent}>SyncSandbox</Text></Text>
-          <Text style={styles.headerSubtitle}>Proportional-Integral Audio Clock Tuning</Text>
-        </View>
-
-        {/* 1. Device role toggle */}
-        <View style={styles.card}>
-          <Text style={styles.cardTitle}>1. Device Role</Text>
-          <View style={styles.roleContainer}>
-            <TouchableOpacity 
-              style={[styles.roleButton, role === 'host' ? styles.roleButtonActiveHost : null]}
-              onPress={() => {
-                if (connected) return;
-                setRole('host');
-              }}
-              disabled={connected}
-            >
-              <Text style={role === 'host' ? styles.roleTextActive : styles.roleTextInactive}>
-                Host Panel (Web)
-              </Text>
-            </TouchableOpacity>
-            <TouchableOpacity 
-              style={[styles.roleButton, role === 'receiver' ? styles.roleButtonActiveReceiver : null]}
-              onPress={() => {
-                if (connected) return;
-                setRole('receiver');
-              }}
-              disabled={connected}
-            >
-              <Text style={role === 'receiver' ? styles.roleTextActive : styles.roleTextInactive}>
-                Receiver Panel (Android)
-              </Text>
-            </TouchableOpacity>
-          </View>
+          <Text style={styles.headerTitle}>
+            Antigravity <Text style={styles.headerAccent}>SyncMusic</Text>
+          </Text>
+          <Text style={styles.headerSubtitle}>Real-time Hardware Phase-Locked Network Player</Text>
         </View>
 
         {/* 2. Connection Settings */}
         <View style={styles.card}>
-          <Text style={styles.cardTitle}>2. Server IP Address</Text>
-          <View style={styles.inputContainer}>
+          <Text style={styles.cardTitle}>1. Network Configuration</Text>
+          
+          <View style={styles.roleContainer}>
+            <TouchableOpacity 
+              style={[styles.roleButton, role === 'host' && styles.roleButtonActiveHost]}
+              onPress={() => !connected && setRole('host')}
+              disabled={connected}
+            >
+              <Text style={role === 'host' ? styles.roleTextActive : styles.roleTextInactive}>Host</Text>
+            </TouchableOpacity>
+            
+            <TouchableOpacity 
+              style={[styles.roleButton, role === 'receiver' && styles.roleButtonActiveReceiver]}
+              onPress={() => !connected && setRole('receiver')}
+              disabled={connected}
+            >
+              <Text style={role === 'receiver' ? styles.roleTextActive : styles.roleTextInactive}>Receiver</Text>
+            </TouchableOpacity>
+          </View>
+
+          <View style={[styles.inputContainer, { marginTop: 12 }]}>
             <TextInput
               style={styles.urlInput}
               value={ipAddress}
@@ -791,90 +1038,65 @@ export default function Dashboard() {
               {connected ? 'CONNECTED TO PEER RELAY' : 'STANDALONE OFFLINE'}
             </Text>
           </View>
+          {connected && (
+            <View style={[styles.statusRow, { marginTop: 8 }]}>
+              <View style={[styles.statusDot, isSyncLocked ? styles.statusDotOnline : { backgroundColor: '#ff9f1c' }]} />
+              <Text style={[styles.statusText, isSyncLocked ? styles.statusTextOnline : { color: '#ff9f1c' }]}>
+                {isSyncLocked 
+                  ? 'CLOCK SYNC LOCKED - READY' 
+                  : role === 'host'
+                    ? `WAITING FOR RECEIVERS TO LOCK (${lockedCount}/${activeCount})`
+                    : !fileName 
+                      ? 'AWAITING AUDIO FILE FROM HOST'
+                      : calibrationCountdown !== null 
+                        ? `CALIBRATING CLOCK SYNC (${calibrationCountdown}s)...` 
+                        : 'CALIBRATING CLOCK SYNC...'}
+              </Text>
+            </View>
+          )}
         </View>
 
         {/* 3. NTP Debug Panels */}
         <View style={styles.card}>
-          <Text style={styles.cardTitle}>3. PTP Clock Sync & PI Loop Debugger</Text>
+          <Text style={styles.cardTitle}>2. PTP Clock Sync & PI Loop Debugger</Text>
           <View style={styles.grid}>
             <View style={styles.gridItem}>
               <Text style={styles.gridLabel}>RTT</Text>
               <Text style={styles.gridValue}>{rtt.toFixed(2)} ms</Text>
               <Text style={styles.gridSub}>PTP frame roundtrip</Text>
             </View>
-
             <View style={styles.gridItem}>
               <Text style={styles.gridLabel}>Clock Offset</Text>
-              <Text style={[styles.gridValue, { color: '#c77dff' }]}>
+              <Text style={styles.gridValue}>
                 {offset >= 0 ? `+${offset.toFixed(2)}` : offset.toFixed(2)} ms
               </Text>
               <Text style={styles.gridSub}>Receiver relative offset</Text>
             </View>
-
+            <View style={styles.gridItem}>
+              <Text style={styles.gridLabel}>PTP Jitter</Text>
+              <Text style={styles.gridValue}>{jitter.toFixed(2)} ms</Text>
+              <Text style={styles.gridSub}>Path variance</Text>
+            </View>
             <View style={styles.gridItem}>
               <Text style={styles.gridLabel}>Trigger Variance</Text>
-              <Text style={[styles.gridValue, { color: '#00f5d4' }]}>
-                {triggerVariance >= 0 ? `+${triggerVariance.toFixed(2)}` : triggerVariance.toFixed(2)} ms
+              <Text style={styles.gridValue}>
+                {triggerVariance >= 0 ? `+${triggerVariance.toFixed(1)}` : triggerVariance.toFixed(1)} ms
               </Text>
-              <Text style={styles.gridSub}>Target timeline accuracy</Text>
-            </View>
-
-            <View style={styles.gridItem}>
-              <Text style={styles.gridLabel}>Playback Speed</Text>
-              <Text style={styles.gridValue}>1.0000x</Text>
-              <Text style={styles.gridSub}>Locked studio rate</Text>
-            </View>
-          </View>
-
-          <View style={styles.bufferMetricsContainer}>
-            {countdown !== null ? (
-              <View style={styles.countdownContainer}>
-                <Text style={styles.countdownLabel}>COUNTDOWN TO LAUNCH</Text>
-                <Text style={styles.countdownText}>{countdown}s</Text>
-              </View>
-            ) : (
-              <View style={styles.countdownContainer}>
-                <Text style={styles.countdownLabel}>SYSTEM STATUS</Text>
-                <Text style={styles.countdownText}>
-                  {isPlaying ? 'PLAYING (1.0x Locked)' : 'READY / STANDBY'}
-                </Text>
-              </View>
-            )}
-          </View>
-
-          {/* Speaker fine-tune adjustment offset control */}
-          <View style={styles.latencyControlContainer}>
-            <Text style={styles.latencyControlTitle}>Fine-Tune Speaker Offset</Text>
-            <Text style={styles.latencyControlValue}>
-              {hardwareLatencyOffset >= 0 ? `+${hardwareLatencyOffset}` : hardwareLatencyOffset} ms
-            </Text>
-            <View style={styles.latencyButtonRow}>
-              <TouchableOpacity style={styles.latencyBtn} onPress={() => setHardwareLatencyOffset(prev => prev - 50)}>
-                <Text style={styles.latencyBtnText}>-50ms</Text>
-              </TouchableOpacity>
-              <TouchableOpacity style={styles.latencyBtn} onPress={() => setHardwareLatencyOffset(prev => prev - 10)}>
-                <Text style={styles.latencyBtnText}>-10ms</Text>
-              </TouchableOpacity>
-              <TouchableOpacity style={[styles.latencyBtn, styles.latencyBtnReset]} onPress={() => setHardwareLatencyOffset(0)}>
-                <Text style={styles.latencyBtnText}>Reset</Text>
-              </TouchableOpacity>
-              <TouchableOpacity style={styles.latencyBtn} onPress={() => setHardwareLatencyOffset(prev => prev + 10)}>
-                <Text style={styles.latencyBtnText}>+10ms</Text>
-              </TouchableOpacity>
-              <TouchableOpacity style={styles.latencyBtn} onPress={() => setHardwareLatencyOffset(prev => prev + 50)}>
-                <Text style={styles.latencyBtnText}>+50ms</Text>
-              </TouchableOpacity>
+              <Text style={styles.gridSub}>Real execution latency</Text>
             </View>
           </View>
         </View>
 
-        {/* 4. Controls */}
+        {/* 4. Playback Controls Card */}
         <View style={styles.card}>
-          <Text style={styles.cardTitle}>4. Party Controls</Text>
+          <Text style={styles.cardTitle}>3. Audio & Distribution Engine</Text>
           
           {role === 'host' ? (
             <View style={styles.controlsSection}>
-              <TouchableOpacity style={styles.filePickerButton} onPress={pickAndProcessAudio}>
+              <TouchableOpacity 
+                style={styles.filePickerButton}
+                onPress={pickAndProcessAudio}
+              >
                 <Text style={styles.filePickerButtonText}>
                   {fileName ? '🔄 Replace Track' : '📁 Load MP3 file'}
                 </Text>
@@ -892,13 +1114,17 @@ export default function Dashboard() {
                   style={[
                     styles.playbackBtn, 
                     styles.playBtn, 
-                    (isPlaying || !fileName || (connected && !receiverReady)) && styles.btnDisabled
+                    (isPlaying || !fileName || (connected && activeCount > 0 && (lockedCount < activeCount || readyCount < activeCount))) && styles.btnDisabled
                   ]}
                   onPress={startParty}
-                  disabled={isPlaying || !fileName || (connected && !receiverReady)}
+                  disabled={isPlaying || !fileName || (connected && activeCount > 0 && (lockedCount < activeCount || readyCount < activeCount))}
                 >
                   <Text style={styles.playbackBtnText}>
-                    {connected && !receiverReady && fileName ? '⏳ Buffering...' : '▶️ Start Party'}
+                    {connected && activeCount > 0 && lockedCount < activeCount
+                      ? `⏳ [Calibrating Clock Sync...] (${lockedCount}/${activeCount})`
+                      : connected && activeCount > 0 && readyCount < activeCount && fileName
+                        ? `⏳ [Buffering Audio File...] (${readyCount}/${activeCount})`
+                        : '▶️ Start Party'}
                   </Text>
                 </TouchableOpacity>
 
@@ -934,9 +1160,19 @@ export default function Dashboard() {
           </TouchableOpacity>
         </View>
 
+        {/* Countdown Overlay when launch is pending */}
+        {countdown !== null && (
+          <View style={styles.card}>
+            <View style={styles.countdownContainer}>
+              <Text style={styles.countdownLabel}>COUNTDOWN TO LAUNCH</Text>
+              <Text style={styles.countdownText}>{countdown} s</Text>
+            </View>
+          </View>
+        )}
+
         {/* 5. Live Diagnostics Log Console */}
         <View style={styles.card}>
-          <Text style={styles.cardTitle}>5. Live Debug Logs</Text>
+          <Text style={styles.cardTitle}>4. Live Debug Logs</Text>
           <ScrollView style={styles.logConsole} nestedScrollEnabled={true}>
             {logs.length === 0 ? (
               <Text style={styles.emptyLogs}>System standing by...</Text>

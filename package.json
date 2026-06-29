@@ -10,6 +10,7 @@
     "react-dom": "19.2.3",
     "react-native": "0.85.3",
     "react-native-sound": "^0.13.0",
+    "react-native-udp": "^4.1.7",
     "react-native-web": "^0.21.2",
     "ws": "^8.21.0"
   },

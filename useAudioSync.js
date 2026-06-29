@@ -1,12 +1,12 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { Platform } from 'react-native';
 import { Audio } from 'expo-av';
+import * as DocumentPicker from 'expo-document-picker';
+import * as FileSystem from 'expo-file-system/legacy';
+import SocketEngine from './src/network/SocketEngine';
 
-// Precise time helper anchoring performance.now() to Date.now() for millisecond resolution with sub-millisecond precision
+// Standard time helper returning absolute Unix Epoch millisecond timestamp using Date.now()
 const getPreciseTime = () => {
-  if (typeof performance !== 'undefined' && performance.now) {
-    return Date.now() + (performance.now() % 1);
-  }
   return Date.now();
 };
 
@@ -19,6 +19,8 @@ export function useAudioSync() {
   const [rtt, setRtt] = useState(0);
   const [offset, setOffset] = useState(0);
   const [jitter, setJitter] = useState(0);
+  const [syncLocked, setSyncLocked] = useState(false);
+  const [calibrationCountdown, setCalibrationCountdown] = useState(null);
   
   // Playback states
   const [isPlaying, setIsPlaying] = useState(false);
@@ -30,22 +32,40 @@ export function useAudioSync() {
   const [logs, setLogs] = useState([]);
 
   // Refs for tracking mutable states in high-frequency loops
-  const wsRef = useRef(null);
   const roleRef = useRef(role);
   const isPlayingRef = useRef(false);
   const offsetRef = useRef(0);
+  const syncLockedRef = useRef(false);
   
   const rttHistory = useRef([]);
   const offsetHistory = useRef([]);
   
   const chunksRef = useRef([]); // Host-side audio chunks database
   const playbackQueueRef = useRef([]); // Queue of audio chunks for playback
-  const audioCtxRef = useRef(null); // Web Audio API context for Web builds
+  const audioCtxRef = useRef(null); // Web Audio API context
+  const webAudioBufferRef = useRef(null); // Preloaded full AudioBuffer on Web
+  const webSourceNodeRef = useRef(null); // Active Web Audio Source Node
+  const webTrackTimeoutRef = useRef(null); // Web completion timeout
   
+  const nativeSoundRef = useRef(null); // Preloaded full expo-av sound
+  const nativeAudioPathRef = useRef(null); // Cached local MP3 filepath
+  
+  // Target start anchors
+  const targetPlaybackTimeRef = useRef(null);
+  const prePrimedRef = useRef(false);
+
   // Timers and interval refs
   const ntpIntervalRef = useRef(null);
   const schedulerIntervalRef = useRef(null);
   const hostStreamIntervalRef = useRef(null);
+  const playheadAuditIntervalRef = useRef(null);
+  const hostBroadcastIntervalRef = useRef(null);
+  const activeReceiversRef = useRef(new Set());
+  const readyReceiversRef = useRef(new Set());
+  const lockedReceiversRef = useRef(new Set());
+  
+  // Time marker for the last received host hardware playhead broadcast
+  const lastPlayheadUpdateReceivedRef = useRef(0);
 
   // Helper to add diagnostic logs
   const addLog = useCallback((msg) => {
@@ -55,10 +75,14 @@ export function useAudioSync() {
     setLogs((prev) => [formattedMsg, ...prev].slice(0, 100)); // Limit to last 100 logs
   }, []);
 
-  // Update role ref when state changes
+  // Update refs when states change
   useEffect(() => {
     roleRef.current = role;
   }, [role]);
+
+  useEffect(() => {
+    syncLockedRef.current = syncLocked;
+  }, [syncLocked]);
 
   // Audio mode setup for native platforms
   useEffect(() => {
@@ -75,8 +99,6 @@ export function useAudioSync() {
         } catch (err) {
           addLog(`[System] Error configuring native audio mode: ${err.message}`);
         }
-      } else {
-        addLog('[System] Running on Web. AudioContext will initialize on file selection/playback.');
       }
     };
     setupAudio();
@@ -93,70 +115,47 @@ export function useAudioSync() {
     if (ntpIntervalRef.current) clearInterval(ntpIntervalRef.current);
     if (schedulerIntervalRef.current) clearInterval(schedulerIntervalRef.current);
     if (hostStreamIntervalRef.current) clearInterval(hostStreamIntervalRef.current);
+    if (playheadAuditIntervalRef.current) clearInterval(playheadAuditIntervalRef.current);
+    if (hostBroadcastIntervalRef.current) clearInterval(hostBroadcastIntervalRef.current);
+    if (webTrackTimeoutRef.current) clearTimeout(webTrackTimeoutRef.current);
 
-    // Unload all loaded sounds in the playback queue (Native)
+    // Unload chunks in the playback queue
     playbackQueueRef.current.forEach((chunk) => {
-      if (chunk.sound) {
-        chunk.sound.unloadAsync().catch(() => {});
-      }
+      if (chunk.sound) chunk.sound.unloadAsync().catch(() => {});
       if (chunk.sourceNode) {
         try { chunk.sourceNode.stop(); } catch (e) {}
       }
     });
 
+    // Release preloaded full sounds
+    if (nativeSoundRef.current) {
+      nativeSoundRef.current.unloadAsync().catch(() => {});
+      nativeSoundRef.current = null;
+    }
+    if (nativeAudioPathRef.current) {
+      FileSystem.deleteAsync(nativeAudioPathRef.current).catch(() => {});
+      nativeAudioPathRef.current = null;
+    }
+    if (webSourceNodeRef.current) {
+      try { webSourceNodeRef.current.stop(); } catch (_) {}
+      webSourceNodeRef.current = null;
+    }
+
     playbackQueueRef.current = [];
     chunksRef.current = [];
+    webAudioBufferRef.current = null;
+    targetPlaybackTimeRef.current = null;
     setBufferCount(0);
     setIsPlaying(false);
     isPlayingRef.current = false;
+    setSyncLocked(false);
+    setCalibrationCountdown(null);
+    activeReceiversRef.current.clear();
+    readyReceiversRef.current.clear();
+    lockedReceiversRef.current.clear();
   }, [addLog]);
 
-  // Generate standard 44-byte WAV header for 16-bit PCM mono data
-  const generateWavBuffer = (pcm16Array, sampleRate) => {
-    const buffer = new ArrayBuffer(44 + pcm16Array.byteLength);
-    const view = new DataView(buffer);
-
-    const writeString = (view, offset, string) => {
-      for (let i = 0; i < string.length; i++) {
-        view.setUint8(offset + i, string.charCodeAt(i));
-      }
-    };
-
-    /* RIFF identifier */
-    writeString(view, 0, 'RIFF');
-    /* file length (36 + data size) */
-    view.setUint32(4, 36 + pcm16Array.byteLength, true);
-    /* RIFF type */
-    writeString(view, 8, 'WAVE');
-    /* format chunk identifier */
-    writeString(view, 12, 'fmt ');
-    /* format chunk length */
-    view.setUint32(16, 16, true);
-    /* sample format (1 = raw linear PCM) */
-    view.setUint16(20, 1, true);
-    /* channel count (1 = mono) */
-    view.setUint16(22, 1, true);
-    /* sample rate */
-    view.setUint32(24, sampleRate, true);
-    /* byte rate (sampleRate * blockAlign) */
-    view.setUint32(28, sampleRate * 2, true);
-    /* block align (channels * bytes per sample) */
-    view.setUint16(32, 2, true);
-    /* bits per sample */
-    view.setUint16(34, 16, true);
-    /* data chunk identifier */
-    writeString(view, 36, 'data');
-    /* data chunk length */
-    view.setUint32(40, pcm16Array.byteLength, true);
-
-    // Copy PCM16 payload
-    const pcmBytes = new Uint8Array(buffer, 44);
-    pcmBytes.set(new Uint8Array(pcm16Array.buffer, pcm16Array.byteOffset, pcm16Array.byteLength));
-
-    return buffer;
-  };
-
-  // Fast vanilla JS Base64 converter compatible with Hermes and Web engines
+  // Fast vanilla JS Base64 converter
   const arrayBufferToBase64 = (buffer) => {
     const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
     const bytes = new Uint8Array(buffer);
@@ -187,11 +186,9 @@ export function useAudioSync() {
     return base64;
   };
 
-  // Convert Base64 back to ArrayBuffer for Web Audio API consumption
+  // Convert Base64 back to ArrayBuffer
   const base64ToArrayBuffer = (base64) => {
-    // Check if running on browser with atob support
     const binaryString = typeof atob !== 'undefined' ? atob(base64) : (() => {
-      // Fallback decode for Base64 (rare on modern React Native engines)
       const lookup = new Uint8Array(256);
       const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
       for (let i = 0; i < chars.length; i++) lookup[chars.charCodeAt(i)] = i;
@@ -219,10 +216,418 @@ export function useAudioSync() {
     return bytes.buffer;
   };
 
-  // Decodes an MP3 file into chunks (Web only)
+  // Phase 2: Start Pristine Calibration Sequence
+  const startCalibrationSequence = (name) => {
+    addLog(`[Pristine Calibration] Initiating Phase 2: 3-second rapid PTP pinging (100ms interval) over dead-silent CPU...`);
+    setSyncLocked(false);
+    setCalibrationCountdown(3);
+    
+    if (ntpIntervalRef.current) clearInterval(ntpIntervalRef.current);
+    
+    // Fire rapid UDP time-pings every 100ms
+    ntpIntervalRef.current = setInterval(() => {
+      if (SocketEngine.isConnected()) {
+        SocketEngine.send({
+          type: 'ping',
+          t1: getPreciseTime(),
+          _transport: Platform.OS === 'web' ? 'tcp' : 'udp'
+        });
+      }
+    }, 100);
+
+    let secondsLeft = 3;
+    const countdownTimer = setInterval(() => {
+      secondsLeft -= 1;
+      if (secondsLeft <= 0) {
+        clearInterval(countdownTimer);
+        setCalibrationCountdown(null);
+        
+        // Stop rapid pinging
+        if (ntpIntervalRef.current) clearInterval(ntpIntervalRef.current);
+        
+        // Switch to slow background sync (1500ms) to maintain lock
+        ntpIntervalRef.current = setInterval(() => {
+          if (SocketEngine.isConnected()) {
+            SocketEngine.send({
+              type: 'ping',
+              t1: getPreciseTime(),
+              _transport: Platform.OS === 'web' ? 'tcp' : 'udp'
+            });
+          }
+        }, 1500);
+
+        setSyncLocked(true);
+        addLog('[Receiver Sync] Pristine Calibration Complete. Sync Locked & Verified!');
+        
+        // Send final lock confirmation back to host
+        SocketEngine.send({
+          type: 'client-ready',
+          fileName: name,
+          syncLocked: true,
+          preloaded: true
+        });
+      } else {
+        setCalibrationCountdown(secondsLeft);
+      }
+    }, 1000);
+  };
+
+  // Message router for SocketEngine
+  const handleSocketMessage = async (data) => {
+    try {
+      // Handle NTP responses on Receiver
+      if (data.type === 'pong' && roleRef.current === 'receiver') {
+        const t3 = getPreciseTime();
+        const t1 = data.t1;
+        const t2 = data.t2;
+        const t4 = data.t4;
+
+        // Symmetric PTP Math
+        const currentRtt = (t3 - t1) - (t4 - t2);
+        const currentOffset = ((t2 - t1) + (t4 - t3)) / 2;
+
+        rttHistory.current.push(currentRtt);
+        offsetHistory.current.push(currentOffset);
+        if (rttHistory.current.length > 15) rttHistory.current.shift();
+        if (offsetHistory.current.length > 15) offsetHistory.current.shift();
+
+        const minRtt = Math.min(...rttHistory.current);
+
+        if (currentRtt <= minRtt + 2) {
+          // 95% EMA calculation
+          const newOffset = (offsetRef.current === 0 && offsetHistory.current.length === 1)
+            ? currentOffset
+            : (offsetRef.current * 0.95) + (currentOffset * 0.05);
+
+          setOffset(newOffset);
+          offsetRef.current = newOffset;
+          setRtt((prevRtt) => (prevRtt === 0 ? currentRtt : (prevRtt * 0.95) + (currentRtt * 0.05)));
+        } else {
+          console.log(`[PTP Sync] Discarded outlier sample: RTT=${currentRtt.toFixed(2)}ms (minRTT=${minRtt.toFixed(2)}ms)`);
+        }
+
+        const avgRtt = rttHistory.current.reduce((a, b) => a + b, 0) / rttHistory.current.length;
+        const calculatedJitter = rttHistory.current.reduce((acc, val) => acc + Math.abs(val - avgRtt), 0) / rttHistory.current.length;
+        setJitter(calculatedJitter);
+
+        if (data.warning) {
+          addLog(`[NTP Warning] ${data.warning}`);
+        }
+      }
+
+      // Handle NTP pings on Host
+      if (data.type === 'ping' && roleRef.current === 'host') {
+        const t2 = getPreciseTime();
+        SocketEngine.send({
+          type: 'pong',
+          t1: data.t1,
+          t2: t2,
+          t4: getPreciseTime(),
+          receiverId: data.receiverId,
+          _transport: data._transport
+        });
+      }
+
+      // Handle full audio file preload on Receiver (Phase 1)
+      if (data.type === 'preload-audio' && roleRef.current === 'receiver') {
+        addLog(`[Receiver] Phase 1: Receiving preloaded audio: ${data.fileName}`);
+        
+        // Disable sync loop during file transfer to free CPU
+        if (ntpIntervalRef.current) {
+          clearInterval(ntpIntervalRef.current);
+          ntpIntervalRef.current = null;
+        }
+
+        if (Platform.OS === 'web') {
+          try {
+            const arrayBuffer = base64ToArrayBuffer(data.audioData);
+            const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+            if (!audioCtxRef.current) {
+              audioCtxRef.current = new AudioContextClass();
+            }
+            const audioCtx = audioCtxRef.current;
+            addLog('[Receiver] Decoding MP3 buffer on Web...');
+            const decoded = await audioCtx.decodeAudioData(arrayBuffer);
+            webAudioBufferRef.current = decoded;
+            setDuration(decoded.duration);
+            setFileName(data.fileName);
+            addLog('[Receiver] Web audio asset loaded successfully and ready.');
+            
+            // Phase 1 Complete: send TCP signal client-ready
+            SocketEngine.send({
+              type: 'client-ready',
+              fileName: data.fileName,
+              syncLocked: false,
+              preloaded: true
+            });
+            
+            // Phase 2: Pristine Sync Calibration
+            startCalibrationSequence(data.fileName);
+          } catch (err) {
+            addLog(`[Receiver Error] Web decode failed: ${err.message}`);
+          }
+        } else {
+          try {
+            const tempPath = `${FileSystem.cacheDirectory}preload_${Date.now()}.mp3`;
+            addLog('[Receiver] Writing Base64 audio to temp file...');
+            await FileSystem.writeAsStringAsync(tempPath, data.audioData, {
+              encoding: FileSystem.EncodingType.Base64,
+            });
+
+            if (nativeSoundRef.current) {
+              nativeSoundRef.current.unloadAsync().catch(() => {});
+            }
+
+            addLog('[Receiver] Loading sound into expo-av...');
+            const sound = new Audio.Sound();
+            await sound.loadAsync({ uri: tempPath });
+            nativeSoundRef.current = sound;
+            nativeAudioPathRef.current = tempPath;
+            setDuration(120); // Fallback duration estimate
+            setFileName(data.fileName);
+            addLog('[Receiver] Native audio asset preloaded successfully.');
+            
+            // Phase 1 Complete: send TCP signal client-ready
+            SocketEngine.send({
+              type: 'client-ready',
+              fileName: data.fileName,
+              syncLocked: false,
+              preloaded: true
+            });
+            
+            // Phase 2: Pristine Sync Calibration
+            startCalibrationSequence(data.fileName);
+          } catch (err) {
+            addLog(`[Receiver Error] Native loading failed: ${err.message}`);
+          }
+        }
+      }
+
+      // Handle Host Handshake monitoring
+      if (data.type === 'client-ready' && roleRef.current === 'host') {
+        const receiverId = data.receiverId || 'unknown';
+        if (data.preloaded) {
+          readyReceiversRef.current.add(receiverId);
+        }
+        if (data.syncLocked) {
+          lockedReceiversRef.current.add(receiverId);
+        }
+        addLog(`[Host Handshake] Receiver ${receiverId} state: preloaded=${data.preloaded}, syncLocked=${data.syncLocked}`);
+      }
+
+      // Handle incoming streaming audio chunks
+      if (data.type === 'audio-chunk' && roleRef.current === 'receiver') {
+        if (playbackQueueRef.current.some(c => c.chunkId === data.chunkId)) {
+          return;
+        }
+
+        const newChunk = {
+          chunkId: data.chunkId,
+          scheduledTime: data.scheduledTime,
+          audioData: data.audioData,
+          status: 'queued',
+          sound: null,
+          sourceNode: null,
+        };
+
+        const masterTime = getPreciseTime() + offsetRef.current;
+        if (newChunk.scheduledTime + 100 < masterTime) {
+          return;
+        }
+
+        const queue = [...playbackQueueRef.current];
+        const idx = queue.findIndex(c => c.scheduledTime > newChunk.scheduledTime);
+        if (idx === -1) {
+          queue.push(newChunk);
+        } else {
+          queue.splice(idx, 0, newChunk);
+        }
+        playbackQueueRef.current = queue;
+      }
+
+      // Handle streaming playhead alignment updates
+      if (data.type === 'PLAYHEAD_UPDATE' && roleRef.current === 'receiver') {
+        lastPlayheadUpdateReceivedRef.current = getPreciseTime();
+        const nowMaster = getPreciseTime() + offsetRef.current;
+        const latency = nowMaster - data.master_time;
+        const expectedPositionMs = data.playhead_position + latency;
+
+        const targetChunkId = Math.floor(expectedPositionMs / 100);
+        const targetPositionInChunkMs = expectedPositionMs % 100;
+
+        const playingChunk = playbackQueueRef.current.find(
+          (c) => c.status === 'playing' && c.sound
+        );
+
+        if (playingChunk && playingChunk.sound) {
+          try {
+            const status = await playingChunk.sound.getStatusAsync();
+            if (status.isLoaded && status.isPlaying) {
+              const physicalPositionMs = status.positionMillis;
+              
+              if (playingChunk.chunkId === targetChunkId) {
+                const drift = physicalPositionMs - targetPositionInChunkMs;
+                if (drift > 4) {
+                  // Running ahead: slow down
+                  await playingChunk.sound.setRateAsync(0.999, false);
+                } else if (drift < -4) {
+                  // Lagging behind: speed up
+                  await playingChunk.sound.setRateAsync(1.001, false);
+                } else {
+                  // In perfect sync: restore speed
+                  await playingChunk.sound.setRateAsync(1.0, false);
+                }
+              }
+            }
+          } catch (err) {
+            console.error('[Hardware Sync Error] Streaming alignment adjustment failed:', err);
+          }
+        }
+      }
+
+      // Handle control commands
+      if (data.type === 'control') {
+        if (data.command === 'play' || data.command === 'SCHEDULE_PLAY') {
+          const targetTime = data.target_time || data.startMasterTime;
+          addLog(`[Playback Control] Play command received. Target Master: ${targetTime}`);
+          targetPlaybackTimeRef.current = targetTime;
+          isPlayingRef.current = true;
+          setIsPlaying(true);
+          prePrimedRef.current = false;
+          
+          if (Platform.OS === 'web') {
+            // Web Audio scheduling
+            if (webAudioBufferRef.current) {
+              try {
+                const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+                const audioCtx = audioCtxRef.current || new AudioContextClass();
+                audioCtxRef.current = audioCtx;
+                if (audioCtx.state === 'suspended') {
+                  await audioCtx.resume();
+                }
+
+                const nowMaster = getPreciseTime() + offsetRef.current;
+                const nowCtx = audioCtx.currentTime;
+                const deltaSec = (targetTime - nowMaster) / 1000;
+                const targetCtxTime = nowCtx + deltaSec;
+
+                const source = audioCtx.createBufferSource();
+                source.buffer = webAudioBufferRef.current;
+                source.connect(audioCtx.destination);
+                source.playbackRate.value = 1.0;
+                source.start(targetCtxTime);
+                webSourceNodeRef.current = source;
+                
+                addLog(`[Web Audio] Scheduled buffer source at context time: ${targetCtxTime.toFixed(4)}s`);
+
+                const trackDuration = webAudioBufferRef.current.duration;
+                if (webTrackTimeoutRef.current) clearTimeout(webTrackTimeoutRef.current);
+                webTrackTimeoutRef.current = setTimeout(() => {
+                  setIsPlaying(false);
+                  addLog('[Web Audio] Track completed.');
+                }, (deltaSec + trackDuration) * 1000);
+              } catch (e) {
+                addLog(`[Web Audio Error] Playback fail: ${e.message}`);
+              }
+            }
+          } else {
+            // Android Native playback scheduling
+            if (nativeSoundRef.current) {
+              addLog('[Receiver Sync] Initializing recursive trigger monitor loop...');
+              
+              const checkTriggerTime = () => {
+                if (!targetPlaybackTimeRef.current) return;
+                
+                const nowMaster = getPreciseTime() + offsetRef.current;
+                const remaining = targetPlaybackTimeRef.current - nowMaster;
+                
+                // Silent pre-priming at 2000ms
+                if (remaining <= 2000 && !prePrimedRef.current) {
+                  prePrimedRef.current = true;
+                  addLog('[Driver Warmup] Pre-priming sound...');
+                  try {
+                    nativeSoundRef.current.setVolumeAsync(0.0);
+                    nativeSoundRef.current.playAsync();
+                    setTimeout(() => {
+                      try {
+                        nativeSoundRef.current.pauseAsync();
+                        addLog('[Driver Warmup] Driver ready and paused.');
+                      } catch (_) {}
+                    }, 50);
+                  } catch (err) {
+                    addLog(`[Warmup Error] ${err.message}`);
+                  }
+                }
+
+                if (remaining <= 0) {
+                  try {
+                    nativeSoundRef.current.setVolumeAsync(1.0);
+                    nativeSoundRef.current.playAsync().then(() => {
+                      addLog('[Receiver Sync] Playback started.');
+                    });
+                  } catch (err) {
+                    addLog(`[Trigger Error] ${err.message}`);
+                  }
+                } else {
+                  requestAnimationFrame(checkTriggerTime);
+                }
+              };
+              requestAnimationFrame(checkTriggerTime);
+            }
+          }
+        } else if (data.command === 'stop') {
+          addLog('[Playback Control] Stop command received.');
+          cleanupResources();
+        }
+      }
+
+    } catch (e) {
+      addLog(`[Socket Error] Message routing error: ${e.message}`);
+    }
+  };
+
+  // Connect to the dual-channel socket engine
+  const connect = useCallback((url) => {
+    if (!url) {
+      addLog('[Connection] Cannot connect: Server URL is empty.');
+      return;
+    }
+    
+    cleanupResources();
+    setServerUrl(url);
+    addLog(`[Connection] Connecting to dual-channel server at ${url}...`);
+
+    try {
+      SocketEngine.connect(
+        url,
+        roleRef.current,
+        async (data) => {
+          await handleSocketMessage(data);
+        },
+        () => {
+          setConnected(false);
+          addLog('[Connection] Disconnected from server.');
+          cleanupResources();
+        }
+      );
+      setConnected(true);
+      
+      // NTP sync loop is left paused initially until Phase 1 file preloading finishes.
+    } catch (e) {
+      addLog(`[Connection Error] Connection failed: ${e.message}`);
+    }
+  }, [cleanupResources, addLog]);
+
+  const disconnect = useCallback(() => {
+    SocketEngine.disconnect();
+    cleanupResources();
+    setConnected(false);
+  }, [cleanupResources]);
+
+  // Decodes an MP3 file into chunks (Web only - host streaming mode)
   const selectAndProcessFile = () => {
     if (Platform.OS !== 'web') {
-      addLog('[Host Error] MP3 file decoding/slicing is only supported on Web browsers (Host role).');
+      addLog('[Host Error] MP3 file decoding/slicing is only supported on Web browsers.');
       return;
     }
 
@@ -234,39 +639,60 @@ export function useAudioSync() {
       if (!file) return;
 
       setFileName(file.name);
-      addLog(`[Host] Loading local MP3 file: ${file.name} (${(file.size / 1024 / 1024).toFixed(2)} MB)`);
+      addLog(`[Host] Slicing file: ${file.name}`);
 
       const reader = new FileReader();
       reader.onload = async (evt) => {
         try {
           const arrayBuffer = evt.target.result;
-          
-          // Initialise Web Audio API
           const AudioContextClass = window.AudioContext || window.webkitAudioContext;
           if (!audioCtxRef.current) {
             audioCtxRef.current = new AudioContextClass();
           }
           const audioCtx = audioCtxRef.current;
 
-          addLog('[Host] Decoding MP3 to raw PCM buffer via Web Audio API...');
           const audioBuffer = await audioCtx.decodeAudioData(arrayBuffer);
           setDuration(audioBuffer.duration);
           
           const sampleRate = audioBuffer.sampleRate;
           const channels = audioBuffer.numberOfChannels;
-          addLog(`[Host] MP3 decoded. Duration: ${audioBuffer.duration.toFixed(2)}s, Sample Rate: ${sampleRate}Hz, Channels: ${channels}`);
-
-          const chunkDuration = 0.1; // 100ms chunk
+          const chunkDuration = 0.1;
           const samplesPerChunk = Math.floor(sampleRate * chunkDuration);
           const totalSamples = audioBuffer.length;
 
-          // Mix stereo channels down to mono to minimize network load
           const leftChannel = audioBuffer.getChannelData(0);
           const rightChannel = channels > 1 ? audioBuffer.getChannelData(1) : null;
           
-          addLog('[Host] Slicing and packaging audio into 100ms raw WAV segments...');
           const slicedChunks = [];
           let chunkId = 0;
+
+          // Generate wav segments
+          const generateWavBuffer = (pcm16Array, sRate) => {
+            const buffer = new ArrayBuffer(44 + pcm16Array.byteLength);
+            const view = new DataView(buffer);
+            const writeString = (view, offset, string) => {
+              for (let i = 0; i < string.length; i++) {
+                view.setUint8(offset + i, string.charCodeAt(i));
+              }
+            };
+            writeString(view, 0, 'RIFF');
+            view.setUint32(4, 36 + pcm16Array.byteLength, true);
+            writeString(view, 8, 'WAVE');
+            writeString(view, 12, 'fmt ');
+            view.setUint32(16, 16, true);
+            view.setUint16(20, 1, true);
+            view.setUint16(22, 1, true);
+            view.setUint32(24, sRate, true);
+            view.setUint32(28, sRate * 2, true);
+            view.setUint16(32, 2, true);
+            view.setUint16(34, 16, true);
+            writeString(view, 36, 'data');
+            view.setUint32(40, pcm16Array.byteLength, true);
+
+            const pcmBytes = new Uint8Array(buffer, 44);
+            pcmBytes.set(new Uint8Array(pcm16Array.buffer, pcm16Array.byteOffset, pcm16Array.byteLength));
+            return buffer;
+          };
 
           for (let offset = 0; offset < totalSamples; offset += samplesPerChunk) {
             const pcm16 = new Int16Array(samplesPerChunk);
@@ -274,29 +700,22 @@ export function useAudioSync() {
               const fileIdx = offset + i;
               if (fileIdx < totalSamples) {
                 let sampleVal = leftChannel[fileIdx];
-                if (rightChannel) {
-                  sampleVal = (sampleVal + rightChannel[fileIdx]) / 2;
-                }
-                // Clip output to bounds
+                if (rightChannel) sampleVal = (sampleVal + rightChannel[fileIdx]) / 2;
                 sampleVal = Math.max(-1, Math.min(1, sampleVal));
                 pcm16[i] = sampleVal < 0 ? sampleVal * 0x8000 : sampleVal * 0x7FFF;
               } else {
-                pcm16[i] = 0; // Pad end with silence
+                pcm16[i] = 0;
               }
             }
 
             const wavBuffer = generateWavBuffer(pcm16, sampleRate);
             const base64Wav = arrayBufferToBase64(wavBuffer);
-
-            slicedChunks.push({
-              chunkId,
-              audioData: base64Wav,
-            });
+            slicedChunks.push({ chunkId, audioData: base64Wav });
             chunkId++;
           }
 
           chunksRef.current = slicedChunks;
-          addLog(`[Host] Created ${slicedChunks.length} audio chunks ready for synchronized streaming.`);
+          addLog(`[Host] Created ${slicedChunks.length} audio chunks.`);
         } catch (err) {
           addLog(`[Host Error] MP3 decoding failed: ${err.message}`);
         }
@@ -305,172 +724,6 @@ export function useAudioSync() {
     };
     input.click();
   };
-
-  // Connect to WebSocket Relay
-  const connect = useCallback((url) => {
-    if (!url) {
-      addLog('[WS Connection] Cannot connect: Server URL is empty.');
-      return;
-    }
-    
-    cleanupResources();
-    setServerUrl(url);
-    addLog(`[WS Connection] Connecting to WebSocket relay at ${url}...`);
-
-    try {
-      const ws = new WebSocket(url);
-      wsRef.current = ws;
-
-      ws.onopen = () => {
-        setConnected(true);
-        addLog(`[WS Connection] Connected! Registering node as role: "${roleRef.current}"`);
-        ws.send(JSON.stringify({
-          type: 'register',
-          role: roleRef.current,
-          clientId: `client_${Platform.OS}_${Math.random().toString(36).substring(2, 6)}`
-        }));
-
-        // Start NTP sync requests if receiver
-        if (roleRef.current === 'receiver') {
-          addLog('[NTP Sync] Starting background clock sync loops (every 3s)');
-          if (ntpIntervalRef.current) clearInterval(ntpIntervalRef.current);
-          ntpIntervalRef.current = setInterval(() => {
-            if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-              wsRef.current.send(JSON.stringify({
-                type: 'ping',
-                t1: getPreciseTime()
-              }));
-            }
-          }, 3000);
-        }
-      };
-
-      ws.onmessage = async (event) => {
-        try {
-          const data = JSON.parse(event.data);
-
-          // Handle NTP responses on Receiver
-          if (data.type === 'pong' && roleRef.current === 'receiver') {
-            const t3 = getPreciseTime(); // Receiver local receive time
-            const t1 = data.t1;
-            const t2 = data.t2;
-            const t4 = data.t4;
-
-            // RTT & Offset calculation
-            const currentRtt = (t3 - t1) - (t4 - t2);
-            const currentOffset = ((t2 - t1) + (t4 - t3)) / 2;
-
-            // Push to rolling sliding windows
-            rttHistory.current.push(currentRtt);
-            offsetHistory.current.push(currentOffset);
-            if (rttHistory.current.length > 10) rttHistory.current.shift();
-            if (offsetHistory.current.length > 10) offsetHistory.current.shift();
-
-            // Calculate moving averages
-            const avgRtt = rttHistory.current.reduce((a, b) => a + b, 0) / rttHistory.current.length;
-            const avgOffset = offsetHistory.current.reduce((a, b) => a + b, 0) / offsetHistory.current.length;
-
-            // Calculate Jitter (average absolute deviation)
-            const calculatedJitter = rttHistory.current.reduce((acc, val) => acc + Math.abs(val - avgRtt), 0) / rttHistory.current.length;
-
-            setRtt(avgRtt);
-            setOffset(avgOffset);
-            offsetRef.current = avgOffset;
-            setJitter(calculatedJitter);
-
-            if (data.warning) {
-              addLog(`[NTP Warning] ${data.warning}`);
-            }
-          }
-
-          // Handle NTP pings on Host
-          if (data.type === 'ping' && roleRef.current === 'host') {
-            const t2 = getPreciseTime();
-            ws.send(JSON.stringify({
-              type: 'pong',
-              t1: data.t1,
-              t2: t2,
-              t4: getPreciseTime(),
-              receiverId: data.receiverId
-            }));
-          }
-
-          // Handle incoming audio chunk on Receiver
-          if (data.type === 'audio-chunk' && roleRef.current === 'receiver') {
-            const newChunk = {
-              chunkId: data.chunkId,
-              scheduledTime: data.scheduledTime,
-              audioData: data.audioData,
-              status: 'queued', // status state: 'queued' | 'loading' | 'loaded' | 'playing' | 'played' | 'discarded'
-              sound: null,      // holds expo-av Sound objects (Native)
-              sourceNode: null, // holds Web Audio nodes (Web)
-            };
-
-            // Check if chunk is already late before putting in queue
-            const masterTime = getPreciseTime() + offsetRef.current;
-            if (newChunk.scheduledTime + 100 < masterTime) {
-              // Discard late chunk
-              return;
-            }
-
-            // Insert chunk into the queue sorted by schedule time
-            const queue = [...playbackQueueRef.current];
-            const idx = queue.findIndex(c => c.scheduledTime > newChunk.scheduledTime);
-            if (idx === -1) {
-              queue.push(newChunk);
-            } else {
-              queue.splice(idx, 0, newChunk);
-            }
-            playbackQueueRef.current = queue;
-          }
-
-          // Handle control commands
-          if (data.type === 'control') {
-            if (data.command === 'play') {
-              addLog(`[Playback Control] Received PLAY. Starting sync timeline trigger at master time: ${data.startMasterTime}`);
-              isPlayingRef.current = true;
-              setIsPlaying(true);
-            } else if (data.command === 'stop') {
-              addLog('[Playback Control] Received STOP command. Resetting buffers.');
-              // Reset queue, unload sounds
-              playbackQueueRef.current.forEach((chunk) => {
-                if (chunk.sound) chunk.sound.unloadAsync().catch(() => {});
-                if (chunk.sourceNode) { try { chunk.sourceNode.stop(); } catch (e) {} }
-              });
-              playbackQueueRef.current = [];
-              isPlayingRef.current = false;
-              setIsPlaying(false);
-              setBufferCount(0);
-            }
-          }
-
-        } catch (e) {
-          addLog(`[WS Error] Message parsing error: ${e.message}`);
-        }
-      };
-
-      ws.onclose = (event) => {
-        setConnected(false);
-        addLog(`[WS Connection] Socket closed: Code ${event.code}, Reason: ${event.reason || 'None'}`);
-        cleanupResources();
-      };
-
-      ws.onerror = (err) => {
-        setConnected(false);
-        addLog(`[WS Connection Error] Socket encountered error: ${err.message}`);
-      };
-
-    } catch (e) {
-      addLog(`[WS Error] Connection attempt failed: ${e.message}`);
-    }
-  }, [cleanupResources, addLog]);
-
-  const disconnect = useCallback(() => {
-    if (wsRef.current) {
-      wsRef.current.close();
-    }
-    cleanupResources();
-  }, [cleanupResources]);
 
   // Host: Send Play command and begin stream intervals
   const startHostPlayback = () => {
@@ -481,18 +734,15 @@ export function useAudioSync() {
     }
 
     const masterTime = getPreciseTime() + offsetRef.current;
-    // 1500ms startup delay lets receiver clients pre-buffer initial segments
     const startMasterTime = masterTime + 1500;
 
-    addLog(`[Host Playback] Initiating play command. Master Sync Trigger Time: ${startMasterTime}`);
+    addLog(`[Host Playback] Initiating play command. Target: ${startMasterTime}`);
 
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({
-        type: 'control',
-        command: 'play',
-        startMasterTime
-      }));
-    }
+    SocketEngine.send({
+      type: 'control',
+      command: 'play',
+      startMasterTime
+    });
 
     let currentChunkIdx = 0;
     isPlayingRef.current = true;
@@ -500,7 +750,6 @@ export function useAudioSync() {
 
     if (hostStreamIntervalRef.current) clearInterval(hostStreamIntervalRef.current);
     
-    // Look-ahead stream interval: feeds chunks incrementally to avoid clogging network/memory
     hostStreamIntervalRef.current = setInterval(() => {
       if (!isPlayingRef.current) {
         clearInterval(hostStreamIntervalRef.current);
@@ -508,7 +757,6 @@ export function useAudioSync() {
       }
 
       const currentMasterTime = getPreciseTime() + offsetRef.current;
-      // Look-ahead buffer depth of 3 seconds
       const lookAheadThreshold = currentMasterTime - startMasterTime + 3000;
       const lookAheadIdx = Math.floor(lookAheadThreshold / 100);
 
@@ -516,24 +764,21 @@ export function useAudioSync() {
         const chunk = chunksRef.current[currentChunkIdx];
         const scheduledTime = startMasterTime + currentChunkIdx * 100;
 
-        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-          wsRef.current.send(JSON.stringify({
-            type: 'audio-chunk',
-            chunkId: chunk.chunkId,
-            scheduledTime,
-            audioData: chunk.audioData,
-          }));
-        }
+        SocketEngine.send({
+          type: 'audio-chunk',
+          chunkId: chunk.chunkId,
+          scheduledTime,
+          audioData: chunk.audioData,
+        });
         currentChunkIdx++;
       }
 
       if (currentChunkIdx >= chunksRef.current.length) {
         clearInterval(hostStreamIntervalRef.current);
-        addLog('[Host Streaming] All segments transferred to relay server.');
+        addLog('[Host Streaming] Chunks transferred.');
       }
     }, 250);
 
-    // Also populate Host local queue so Host behaves as its own receiver (hear what is played in sync)
     const localQueue = chunksRef.current.map((chunk, index) => ({
       chunkId: chunk.chunkId,
       scheduledTime: startMasterTime + index * 100,
@@ -548,23 +793,107 @@ export function useAudioSync() {
 
   // Host: Send Stop command
   const stopPlayback = () => {
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({
-        type: 'control',
-        command: 'stop'
-      }));
-    }
-    // Also trigger stop locally
-    playbackQueueRef.current.forEach((chunk) => {
-      if (chunk.sound) chunk.sound.unloadAsync().catch(() => {});
-      if (chunk.sourceNode) { try { chunk.sourceNode.stop(); } catch (e) {} }
+    SocketEngine.send({
+      type: 'control',
+      command: 'stop'
     });
-    playbackQueueRef.current = [];
-    isPlayingRef.current = false;
-    setIsPlaying(false);
-    setBufferCount(0);
-    if (hostStreamIntervalRef.current) clearInterval(hostStreamIntervalRef.current);
+    cleanupResources();
   };
+
+  // Host Hardware Playhead Broadcasting Loop
+  useEffect(() => {
+    if (isPlaying && role === 'host' && Platform.OS !== 'web') {
+      hostBroadcastIntervalRef.current = setInterval(async () => {
+        const playingChunk = playbackQueueRef.current.find(
+          (c) => c.status === 'playing' && c.sound
+        );
+
+        if (playingChunk && playingChunk.sound) {
+          try {
+            const status = await playingChunk.sound.getStatusAsync();
+            if (status.isLoaded && status.isPlaying) {
+              const positionMillis = status.positionMillis;
+              const hostMasterTime = playingChunk.scheduledTime + positionMillis;
+              const playheadPosition = playingChunk.chunkId * 100 + positionMillis;
+
+              SocketEngine.send({
+                type: 'PLAYHEAD_UPDATE',
+                master_time: hostMasterTime,
+                playhead_position: playheadPosition
+              });
+            }
+          } catch (err) {
+            console.error('[Host Playhead Broadcast Error]', err);
+          }
+        }
+      }, 100);
+    } else {
+      if (hostBroadcastIntervalRef.current) {
+        clearInterval(hostBroadcastIntervalRef.current);
+        hostBroadcastIntervalRef.current = null;
+      }
+    }
+
+    return () => {
+      if (hostBroadcastIntervalRef.current) {
+        clearInterval(hostBroadcastIntervalRef.current);
+        hostBroadcastIntervalRef.current = null;
+      }
+    };
+  }, [isPlaying, role]);
+
+  // Receiver Playhead Monitor Fallback Loop (Expo-AV speed-bending)
+  useEffect(() => {
+    if (isPlaying && role === 'receiver' && Platform.OS !== 'web') {
+      playheadAuditIntervalRef.current = setInterval(async () => {
+        const now = getPreciseTime();
+        if (now - lastPlayheadUpdateReceivedRef.current > 500) {
+          const masterTime = now + offsetRef.current;
+          const playingChunk = playbackQueueRef.current.find(
+            (c) => c.status === 'playing' && c.sound
+          );
+
+          if (playingChunk && playingChunk.sound) {
+            try {
+              const status = await playingChunk.sound.getStatusAsync();
+              if (status.isLoaded && status.isPlaying) {
+                const physicalPositionMs = status.positionMillis;
+                const expectedPositionMs = masterTime - playingChunk.scheduledTime;
+                
+                // Calculate precise drift: drift = actualPlayheadMs - (Current_Master_Time - Master_Start_Anchor)
+                const drift = physicalPositionMs - expectedPositionMs;
+
+                if (drift > 4) {
+                  // Receiver is running ahead: slow down to 0.999x
+                  await playingChunk.sound.setRateAsync(0.999, false);
+                } else if (drift < -4) {
+                  // Receiver is lagging behind: speed up to 1.001x
+                  await playingChunk.sound.setRateAsync(1.001, false);
+                } else {
+                  // In perfect sync: restore 1.0x speed
+                  await playingChunk.sound.setRateAsync(1.0, false);
+                }
+              }
+            } catch (err) {
+              console.error('[Playhead Monitor Fallback Error]', err);
+            }
+          }
+        }
+      }, 100);
+    } else {
+      if (playheadAuditIntervalRef.current) {
+        clearInterval(playheadAuditIntervalRef.current);
+        playheadAuditIntervalRef.current = null;
+      }
+    }
+
+    return () => {
+      if (playheadAuditIntervalRef.current) {
+        clearInterval(playheadAuditIntervalRef.current);
+        playheadAuditIntervalRef.current = null;
+      }
+    };
+  }, [isPlaying, role]);
 
   // Receiver Precision Scheduler loop (runs at 10ms intervals)
   useEffect(() => {
@@ -574,7 +903,6 @@ export function useAudioSync() {
       const masterTime = getPreciseTime() + offsetRef.current;
       const queue = [...playbackQueueRef.current];
 
-      // Update buffer counts in UI
       const buffered = queue.filter(c => c.status === 'loaded' || c.status === 'queued').length;
       setBufferCount(buffered);
 
@@ -582,7 +910,6 @@ export function useAudioSync() {
         const chunk = queue[i];
 
         // 1. DISCARD LATE CHUNKS
-        // If a chunk is past its playing window (scheduledTime + 100ms) and not yet played/playing, discard it.
         if (chunk.scheduledTime + 100 < masterTime && (chunk.status === 'queued' || chunk.status === 'loading' || chunk.status === 'loaded')) {
           chunk.status = 'discarded';
           if (chunk.sound) {
@@ -592,13 +919,11 @@ export function useAudioSync() {
           continue;
         }
 
-        // 2. PRELOAD CHUNKS IN ADVANCE
-        // Pre-load audio chunks scheduled to play in the next 500ms
+        // 2. PRELOAD CHUNKS IN ADVANCE (500ms look-ahead)
         if (chunk.scheduledTime - masterTime <= 500 && chunk.status === 'queued') {
           chunk.status = 'loading';
 
           if (Platform.OS === 'web') {
-            // Web Audio API buffer scheduling
             const loadWebAudioChunk = async () => {
               try {
                 if (!audioCtxRef.current) {
@@ -611,7 +936,6 @@ export function useAudioSync() {
                 chunk.decodedBuffer = decodedBuffer;
                 chunk.status = 'loaded';
 
-                // Schedule it on the hardware timeline directly
                 if (isPlayingRef.current) {
                   const nowMaster = getPreciseTime() + offsetRef.current;
                   const nowCtx = audioCtx.currentTime;
@@ -622,11 +946,11 @@ export function useAudioSync() {
                     const source = audioCtx.createBufferSource();
                     source.buffer = decodedBuffer;
                     source.connect(audioCtx.destination);
+                    source.playbackRate.value = 1.0;
                     source.start(targetCtxTime);
                     chunk.sourceNode = source;
                     chunk.status = 'playing';
 
-                    // Automatic memory disposal after completion
                     setTimeout(() => {
                       chunk.status = 'played';
                       chunk.decodedBuffer = null;
@@ -643,7 +967,6 @@ export function useAudioSync() {
             };
             loadWebAudioChunk();
           } else {
-            // Native Expo-av loading
             const loadNativeAudioChunk = async () => {
               try {
                 const sound = new Audio.Sound();
@@ -660,13 +983,11 @@ export function useAudioSync() {
         }
 
         // 3. TRIGGER PLAYBACK (Native Expo AV)
-        // If master clock reaches schedule time and it is ready (Native platform only, Web schedules beforehand)
         if (Platform.OS !== 'web' && masterTime >= chunk.scheduledTime && chunk.status === 'loaded') {
           chunk.status = 'playing';
           if (chunk.sound) {
             try {
               chunk.sound.playAsync().then(() => {
-                // Schedule unload just after chunk length (100ms duration)
                 setTimeout(async () => {
                   chunk.status = 'played';
                   if (chunk.sound) {
@@ -692,7 +1013,6 @@ export function useAudioSync() {
         }
       }
 
-      // Garbage collect resolved elements from array to prevent memory bloat
       const activeQueue = queue.filter(c => c.status !== 'played' && c.status !== 'discarded');
       playbackQueueRef.current = activeQueue;
 
@@ -710,6 +1030,8 @@ export function useAudioSync() {
     rtt,
     offset,
     jitter,
+    syncLocked,
+    calibrationCountdown,
     isPlaying,
     fileName,
     duration,

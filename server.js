@@ -147,8 +147,10 @@ wss.on('connection', (ws, req) => {
             type: 'client-ready',
             receiverId: clientId,
             fileName: data.fileName,
+            syncLocked: data.syncLocked,
+            preloaded: data.preloaded,
           });
-          console.log(`[Server] Relaying client-ready notification from receiver: ${clientId}`);
+          console.log(`[Server] Relaying client-ready notification from receiver: ${clientId} (Locked: ${data.syncLocked}, Preloaded: ${data.preloaded})`);
           for (const [id, client] of clients.entries()) {
             if (client.role === 'host' && client.ws.readyState === ws.OPEN) {
               client.ws.send(readyPayload);
