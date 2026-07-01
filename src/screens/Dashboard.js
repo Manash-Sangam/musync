@@ -13,6 +13,7 @@ import {
 import * as DocumentPicker from 'expo-document-picker';
 import * as FileSystem from 'expo-file-system/legacy';
 import { Asset } from 'expo-asset';
+import Constants from 'expo-constants';
 const Sound = Platform.OS !== 'web' ? require('react-native-sound').default : null;
 import SocketEngine from '../network/SocketEngine';
 import PlaybackScheduler from '../audio/PlaybackScheduler';
@@ -27,6 +28,8 @@ export default function Dashboard() {
   const [syncLocked, setSyncLocked] = useState(false);
   const [calibrationCountdown, setCalibrationCountdown] = useState(null);
   const [ipAddress, setIpAddress] = useState('192.168.1.44'); // Default local IP
+  const [discoveredHosts, setDiscoveredHosts] = useState([]);
+  const [isScanning, setIsScanning] = useState(false);
 
   const syncLockedRef = useRef(false);
   const fileNameRef = useRef('');
@@ -128,7 +131,7 @@ export default function Dashboard() {
   // Configure native audio mode and session cleanups on mount
   useEffect(() => {
     const setupNativeAudio = async () => {
-      if (Platform.OS !== 'web' && Audio) {
+      if (Platform.OS !== 'web' && typeof Audio !== 'undefined') {
         try {
           await Audio.setAudioModeAsync({
             allowsRecordingIOS: false,
@@ -179,6 +182,36 @@ export default function Dashboard() {
 
     return () => clearInterval(timeoutInterval);
   }, [connected, role]);
+
+  // Automatic ZeroConf Scanning for Receivers
+  useEffect(() => {
+    if (Platform.OS === 'web') return;
+    if (role === 'receiver' && !connected) {
+      setIsScanning(true);
+      setDiscoveredHosts([]);
+      SocketEngine.startDiscovery(
+        (host) => {
+          setDiscoveredHosts((prev) => {
+            if (prev.some((h) => h.ipAddress === host.ipAddress)) {
+              return prev;
+            }
+            return [...prev, host];
+          });
+        },
+        (err) => {
+          addLog(`[mDNS Scan Error] ${err.message}`);
+        }
+      );
+      return () => {
+        SocketEngine.stopDiscovery();
+        setIsScanning(false);
+      };
+    } else {
+      SocketEngine.stopDiscovery();
+      setIsScanning(false);
+      setDiscoveredHosts([]);
+    }
+  }, [role, connected]);
 
   const disconnectSession = () => {
     addLog('[Cleanup] Disconnecting active socket and clearing schedulers...');
@@ -427,26 +460,42 @@ export default function Dashboard() {
   };
 
   // Connect to the socket server
-  const handleConnect = () => {
+  const handleConnect = (targetIpAddress) => {
     if (connected) {
       disconnectSession();
       return;
     }
 
-    const serverUrl = `ws://${ipAddress}:8082`;
-    addLog(`[Socket] Connecting to ${serverUrl} as role: "${role}"...`);
-
-    SocketEngine.connect(
-      serverUrl,
-      role,
-      (data) => handleSocketMessage(data),
-      () => {
-        addLog('[Socket] Disconnected from server.');
-        setConnected(false);
-        disconnectSession();
-      }
-    );
-    setConnected(true);
+    if (role === 'host') {
+      const hostPartyName = `${Constants.deviceName || 'Device'}_Party`;
+      addLog(`[Socket] Starting P2P Control Server as Host (Party name: "${hostPartyName}")...`);
+      SocketEngine.connect(
+        '',
+        'host',
+        (data) => handleSocketMessage(data),
+        () => {
+          addLog('[Socket] Host Server stopped.');
+          setConnected(false);
+          disconnectSession();
+        },
+        hostPartyName
+      );
+      setConnected(true);
+    } else {
+      const targetIp = targetIpAddress || ipAddress;
+      addLog(`[Socket] Connecting to Host at ${targetIp}:50007 as Receiver...`);
+      SocketEngine.connect(
+        targetIp,
+        'receiver',
+        (data) => handleSocketMessage(data),
+        () => {
+          addLog('[Socket] Disconnected from Host.');
+          setConnected(false);
+          disconnectSession();
+        }
+      );
+      setConnected(true);
+    }
 
     // If Web, initialize and resume AudioContext immediately on user interaction
     if (Platform.OS === 'web') {
@@ -1016,26 +1065,89 @@ export default function Dashboard() {
             </TouchableOpacity>
           </View>
 
-          <View style={[styles.inputContainer, { marginTop: 12 }]}>
-            <TextInput
-              style={styles.urlInput}
-              value={ipAddress}
-              onChangeText={setIpAddress}
-              placeholder="e.g. 192.168.1.44"
-              placeholderTextColor="#556"
-              editable={!connected}
-            />
-            <TouchableOpacity 
-              style={[styles.connButton, connected ? styles.connButtonDisconnect : styles.connButtonConnect]}
-              onPress={handleConnect}
-            >
-              <Text style={styles.connButtonText}>{connected ? 'Leave' : 'Join'}</Text>
-            </TouchableOpacity>
-          </View>
+          {role === 'host' ? (
+            <View style={{ marginTop: 12 }}>
+              <TouchableOpacity 
+                style={[styles.connButton, connected ? styles.connButtonDisconnect : styles.connButtonConnect, { width: '100%' }]}
+                onPress={() => handleConnect()}
+              >
+                <Text style={styles.connButtonText}>
+                  {connected ? '⏹️ Stop Host Server' : '🚀 Start Host Server'}
+                </Text>
+              </TouchableOpacity>
+            </View>
+          ) : (
+            <View style={{ marginTop: 12 }}>
+              {!connected && (
+                <View style={{ marginBottom: 12 }}>
+                  {isScanning && (
+                    <View style={styles.scanningContainer}>
+                      <ActivityIndicator size="small" color="#00f5d4" />
+                      <Text style={styles.scanningText}>Scanning subnet for active parties...</Text>
+                    </View>
+                  )}
+                  {discoveredHosts.length > 0 ? (
+                    <View>
+                      <Text style={styles.scanHeader}>Discovered Parties:</Text>
+                      {discoveredHosts.map((host, idx) => (
+                        <TouchableOpacity 
+                          key={idx} 
+                          style={styles.hostItem}
+                          onPress={() => handleConnect(host.ipAddress)}
+                        >
+                          <Text style={styles.hostName}>🎉 {host.name}</Text>
+                          <Text style={styles.hostIpText}>{host.ipAddress}</Text>
+                        </TouchableOpacity>
+                      ))}
+                    </View>
+                  ) : (
+                    !isScanning && <Text style={[styles.scanningText, { marginVertical: 8 }]}>No active parties found on local network.</Text>
+                  )}
+                </View>
+              )}
+
+              {/* Collapsible Manual IP Input Fallback */}
+              {!connected && (
+                <View style={{ borderTopWidth: 1, borderColor: '#1e2942', paddingTop: 12, marginTop: 6 }}>
+                  <Text style={[styles.scanHeader, { marginBottom: 8 }]}>Or Join Manually (IP Fallback):</Text>
+                  <View style={styles.inputContainer}>
+                    <TextInput
+                      style={styles.urlInput}
+                      value={ipAddress}
+                      onChangeText={setIpAddress}
+                      placeholder="e.g. 192.168.1.15"
+                      placeholderTextColor="#556"
+                      keyboardType="numeric"
+                    />
+                    <TouchableOpacity 
+                      style={[styles.connButton, styles.connButtonConnect]}
+                      onPress={() => handleConnect(ipAddress)}
+                    >
+                      <Text style={styles.connButtonText}>Connect</Text>
+                    </TouchableOpacity>
+                  </View>
+                </View>
+              )}
+
+              {connected && (
+                <TouchableOpacity 
+                  style={[styles.connButton, styles.connButtonDisconnect, { width: '100%' }]}
+                  onPress={() => handleConnect()}
+                >
+                  <Text style={styles.connButtonText}>🔌 Leave Party</Text>
+                </TouchableOpacity>
+              )}
+            </View>
+          )}
+
           <View style={styles.statusRow}>
             <View style={[styles.statusDot, connected ? styles.statusDotOnline : styles.statusDotOffline]} />
             <Text style={[styles.statusText, connected ? styles.statusTextOnline : styles.statusTextOffline]}>
-              {connected ? 'CONNECTED TO PEER RELAY' : 'STANDALONE OFFLINE'}
+              {connected 
+                ? role === 'host'
+                  ? `P2P HOST ACTIVE (${activeCount} PEERS CONNECTED)`
+                  : 'CONNECTED TO PARTY HOST'
+                : 'STANDALONE OFFLINE'}
             </Text>
           </View>
           {connected && (
@@ -1555,5 +1667,45 @@ const styles = StyleSheet.create({
     color: '#c9d1d9',
     fontSize: 10,
     fontWeight: 'bold',
+  },
+  scanHeader: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#8b9bb4',
+    marginTop: 14,
+    marginBottom: 6,
+    textTransform: 'uppercase',
+    letterSpacing: 0.5,
+  },
+  hostItem: {
+    backgroundColor: '#0a0d16',
+    borderWidth: 1,
+    borderColor: '#1e2942',
+    borderRadius: 8,
+    padding: 12,
+    marginBottom: 8,
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  hostName: {
+    color: '#fff',
+    fontSize: 14,
+    fontWeight: '600',
+  },
+  hostIpText: {
+    color: '#00f5d4',
+    fontSize: 12,
+    fontWeight: '500',
+  },
+  scanningContainer: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 10,
+  },
+  scanningText: {
+    color: '#6c7a9c',
+    fontSize: 13,
+    marginLeft: 8,
   },
 });
