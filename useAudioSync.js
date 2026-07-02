@@ -226,6 +226,15 @@ export function useAudioSync() {
   // Phase 2: Start Pristine Calibration Sequence
   const startCalibrationSequence = (name) => {
     addLog(`[Pristine Calibration] Initiating Phase 2: 3-second rapid PTP pinging (100ms interval) over dead-silent CPU...`);
+    
+    // Reset sync statistics to force clean calibration
+    rttHistory.current = [];
+    offsetHistory.current = [];
+    offsetRef.current = 0;
+    setOffset(0);
+    setRtt(0);
+    setJitter(0);
+    
     setSyncLocked(false);
     setCalibrationCountdown(3);
     
@@ -303,10 +312,11 @@ export function useAudioSync() {
         const minRtt = Math.min(...rttHistory.current);
 
         if (currentRtt <= minRtt + 2) {
-          // 95% EMA calculation
+          // Fast learning rate (0.3) for the first 30 samples, slow (0.05) afterwards to maintain stability
+          const emaFactor = rttHistory.current.length <= 30 ? 0.3 : 0.05;
           const newOffset = (offsetRef.current === 0 && offsetHistory.current.length === 1)
             ? currentOffset
-            : (offsetRef.current * 0.95) + (currentOffset * 0.05);
+            : (offsetRef.current * (1 - emaFactor)) + (currentOffset * emaFactor);
 
           setOffset(newOffset);
           offsetRef.current = newOffset;
@@ -369,8 +379,10 @@ export function useAudioSync() {
               preloaded: true
             });
             
-            // Phase 2: Pristine Sync Calibration
-            startCalibrationSequence(data.fileName);
+            // Phase 2: Start Pristine Calibration Sequence after 500ms cooling period to let CPU settle
+            setTimeout(() => {
+              startCalibrationSequence(data.fileName);
+            }, 500);
           } catch (err) {
             addLog(`[Receiver Error] Web decode failed: ${err.message}`);
           }
@@ -403,8 +415,10 @@ export function useAudioSync() {
               preloaded: true
             });
             
-            // Phase 2: Pristine Sync Calibration
-            startCalibrationSequence(data.fileName);
+            // Phase 2: Start Pristine Calibration Sequence after 500ms cooling period to let CPU settle
+            setTimeout(() => {
+              startCalibrationSequence(data.fileName);
+            }, 500);
           } catch (err) {
             addLog(`[Receiver Error] Native loading failed: ${err.message}`);
           }

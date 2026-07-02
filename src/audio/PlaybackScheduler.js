@@ -74,14 +74,17 @@ class PlaybackScheduler {
       activeRtt = avgRtt;
     }
 
-    // Apply 95% EMA calculation ONLY to incoming packets that pass the filter
+    // Apply EMA calculation ONLY to incoming packets that pass the filter
     if (rtt <= minRtt + 2) {
       if (this.offset === 0 && this.syncSamples.length === 1) {
         this.offset = activeOffset;
+        this.rtt = activeRtt;
       } else {
-        this.offset = (this.offset * 0.95) + (activeOffset * 0.05);
+        // Fast learning rate (0.3) for the first 30 samples, slow (0.05) afterwards to maintain stability
+        const emaFactor = this.syncSamples.length <= 30 ? 0.3 : 0.05;
+        this.offset = (this.offset * (1 - emaFactor)) + (activeOffset * emaFactor);
+        this.rtt = (this.rtt === 0) ? activeRtt : (this.rtt * (1 - emaFactor)) + (activeRtt * emaFactor);
       }
-      this.rtt = (this.rtt === 0) ? activeRtt : (this.rtt * 0.95) + (activeRtt * 0.05);
     } else {
       console.log(`[PTP Sync] Discarded outlier sample: RTT=${rtt.toFixed(2)}ms (minRTT=${minRtt.toFixed(2)}ms)`);
     }
@@ -99,6 +102,17 @@ class PlaybackScheduler {
       offset: this.offset,
       jitter: this.jitter
     };
+  }
+
+  /**
+   * Reset all sync histories and stats to force clean recalibration
+   */
+  reset() {
+    this.offset = 0;
+    this.rtt = 0;
+    this.jitter = 0;
+    this.syncSamples = [];
+    console.log('[PlaybackScheduler] Clock synchronization stats reset for new calibration phase.');
   }
 }
 

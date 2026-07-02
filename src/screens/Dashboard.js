@@ -533,6 +533,7 @@ export default function Dashboard() {
   // Phase 2: Start Pristine Calibration Sequence
   const startCalibrationSequence = (name) => {
     addLog(`[Pristine Calibration] Initiating Phase 2: 3-second rapid PTP pinging (100ms interval) over dead-silent CPU...`);
+    PlaybackScheduler.reset();
     updateSyncLocked(false);
     setCalibrationCountdown(3);
     
@@ -669,8 +670,10 @@ export default function Dashboard() {
               preloaded: true
             });
             
-            // Phase 2: Start Pristine Calibration Sequence
-            startCalibrationSequence(data.fileName);
+            // Phase 2: Start Pristine Calibration Sequence after 500ms cooling period to let CPU settle
+            setTimeout(() => {
+              startCalibrationSequence(data.fileName);
+            }, 500);
           } catch (err) {
             addLog(`[Receiver Error] Web decode failed: ${err.message}`);
           }
@@ -729,8 +732,10 @@ export default function Dashboard() {
                 preloaded: true
               });
 
-              // Phase 2: Start Pristine Calibration Sequence
-              startCalibrationSequence(data.fileName);
+              // Phase 2: Start Pristine Calibration Sequence after 500ms cooling period to let CPU settle
+              setTimeout(() => {
+                startCalibrationSequence(data.fileName);
+              }, 500);
             });
           } catch (err) {
             addLog(`[Receiver Error] Native file cache failed: ${err.message}`);
