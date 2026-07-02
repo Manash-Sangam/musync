@@ -5,8 +5,15 @@ import * as DocumentPicker from 'expo-document-picker';
 import * as FileSystem from 'expo-file-system/legacy';
 import SocketEngine from './src/network/SocketEngine';
 
-// Standard time helper returning absolute Unix Epoch millisecond timestamp using Date.now()
+// Standard time helper returning absolute Unix Epoch millisecond timestamp using high-resolution performance clock if available
+const globalTimeOrigin = typeof performance !== 'undefined' && typeof performance.now === 'function'
+  ? Date.now() - performance.now()
+  : 0;
+
 const getPreciseTime = () => {
+  if (globalTimeOrigin) {
+    return globalTimeOrigin + performance.now();
+  }
   return Date.now();
 };
 
@@ -229,7 +236,6 @@ export function useAudioSync() {
       if (SocketEngine.isConnected()) {
         SocketEngine.send({
           type: 'ping',
-          t1: getPreciseTime(),
           _transport: Platform.OS === 'web' ? 'tcp' : 'udp'
         });
       }
@@ -250,7 +256,6 @@ export function useAudioSync() {
           if (SocketEngine.isConnected()) {
             SocketEngine.send({
               type: 'ping',
-              t1: getPreciseTime(),
               _transport: Platform.OS === 'web' ? 'tcp' : 'udp'
             });
           }
@@ -277,7 +282,11 @@ export function useAudioSync() {
     try {
       // Handle NTP responses on Receiver
       if (data.type === 'pong' && roleRef.current === 'receiver') {
-        const t3 = getPreciseTime();
+        // Reject NTP pong responses intended for other receivers
+        if (data.receiverId && data.receiverId !== SocketEngine.clientId) {
+          return;
+        }
+        const t3 = data.rxTime || getPreciseTime();
         const t1 = data.t1;
         const t2 = data.t2;
         const t4 = data.t4;
@@ -317,12 +326,11 @@ export function useAudioSync() {
 
       // Handle NTP pings on Host
       if (data.type === 'ping' && roleRef.current === 'host') {
-        const t2 = getPreciseTime();
+        const t2 = data.rxTime || getPreciseTime();
         SocketEngine.send({
           type: 'pong',
           t1: data.t1,
           t2: t2,
-          t4: getPreciseTime(),
           receiverId: data.receiverId,
           _transport: data._transport
         });

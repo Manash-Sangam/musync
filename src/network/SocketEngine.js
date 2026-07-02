@@ -7,6 +7,7 @@
  */
 
 import { Platform } from 'react-native';
+import PlaybackScheduler from '../audio/PlaybackScheduler';
 
 const TcpSocket = Platform.OS !== 'web'
   ? (require('react-native-tcp-socket').default || require('react-native-tcp-socket'))
@@ -23,6 +24,7 @@ class SocketEngine {
     this.hostIp = null;
     this.receiverAddresses = new Set();
     this.clientSockets = new Set();
+    this.receiverIps = new Map(); // Maps receiverId -> remote IP for unicast routing
     this.tcpServer = null;
     this.tcpClient = null;
     this.udpSocket = null;
@@ -138,12 +140,17 @@ class SocketEngine {
         });
 
         this.udpSocket.on('message', (msg, rinfo) => {
+          const rxTime = PlaybackScheduler.getPreciseTime();
           try {
             const parsed = JSON.parse(msg.toString());
             parsed._transport = 'udp';
+            parsed.rxTime = rxTime;
             if (rinfo && rinfo.address) {
               const cleanIp = rinfo.address.replace(/^.*:/, '');
               this.receiverAddresses.add(cleanIp);
+              if (parsed.receiverId) {
+                this.receiverIps.set(parsed.receiverId, cleanIp);
+              }
             }
             if (this.onMessageCallback) {
               this.onMessageCallback(parsed);
@@ -251,9 +258,11 @@ class SocketEngine {
         });
 
         this.udpSocket.on('message', (msg, rinfo) => {
+          const rxTime = PlaybackScheduler.getPreciseTime();
           try {
             const parsed = JSON.parse(msg.toString());
             parsed._transport = 'udp';
+            parsed.rxTime = rxTime;
             if (this.onMessageCallback) {
               this.onMessageCallback(parsed);
             }
@@ -289,6 +298,14 @@ class SocketEngine {
   send(payload) {
     if (!payload || !payload.type) return false;
 
+    // Dynamically inject precise transmission timestamps right before sending
+    if (payload.type === 'ping') {
+      payload.t1 = PlaybackScheduler.getPreciseTime();
+      payload.receiverId = this.clientId;
+    } else if (payload.type === 'pong') {
+      payload.t4 = PlaybackScheduler.getPreciseTime();
+    }
+
     // Force NTP sync messages to run over UDP Sync Channel
     if (payload.type === 'ping' || payload.type === 'pong') {
       payload._transport = 'udp';
@@ -300,12 +317,20 @@ class SocketEngine {
         try {
           const msg = JSON.stringify(payload);
           if (this.role === 'host') {
-            this.receiverAddresses.forEach((ip) => {
-              this.udpSocket.send(msg, undefined, undefined, 50005, ip, (err) => {
-                if (err) console.error(`[SocketEngine] UDP send error to ${ip}:50005`, err);
+            // Unicast routing for NTP pong messages to prevent broadcast congestion and interference
+            if (payload.type === 'pong' && payload.receiverId && this.receiverIps.has(payload.receiverId)) {
+              const targetIp = this.receiverIps.get(payload.receiverId);
+              this.udpSocket.send(msg, undefined, undefined, 50005, targetIp, (err) => {
+                if (err) console.error(`[SocketEngine] UDP unicast send error to ${targetIp}:50005`, err);
               });
-            });
-            this.udpSocket.send(msg, undefined, undefined, 50005, '255.255.255.255', (err) => {});
+            } else {
+              this.receiverAddresses.forEach((ip) => {
+                this.udpSocket.send(msg, undefined, undefined, 50005, ip, (err) => {
+                  if (err) console.error(`[SocketEngine] UDP send error to ${ip}:50005`, err);
+                });
+              });
+              this.udpSocket.send(msg, undefined, undefined, 50005, '255.255.255.255', (err) => {});
+            }
           } else if (this.role === 'receiver' && this.hostIp) {
             this.udpSocket.send(msg, undefined, undefined, 50006, this.hostIp, (err) => {
               if (err) console.error(`[SocketEngine] UDP send error to Host ${this.hostIp}:50006`, err);
@@ -392,6 +417,7 @@ class SocketEngine {
     }
 
     this.receiverAddresses = new Set();
+    this.receiverIps = new Map();
     this.hostIp = null;
     this.role = 'unknown';
   }

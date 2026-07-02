@@ -381,6 +381,21 @@ export default function Dashboard() {
           nativeSoundRef.current = sound;
           setDuration(sound.getDuration());
           addLog(`[Host] Local sound loaded successfully! Duration: ${sound.getDuration().toFixed(2)}s`);
+          
+          // Immediate background pre-priming to warm up Android audio driver
+          try {
+            sound.setVolume(0.0);
+            sound.play(() => {});
+            setTimeout(() => {
+              try {
+                sound.stop();
+                sound.setVolume(1.0);
+                addLog('[Host Warmup] Immediate driver pre-priming completed.');
+              } catch (_) {}
+            }, 100);
+          } catch (e) {
+            console.warn('Immediate pre-priming failed on host:', e);
+          }
         });
       }
 
@@ -528,7 +543,6 @@ export default function Dashboard() {
       if (SocketEngine.isConnected()) {
         SocketEngine.send({
           type: 'ping',
-          t1: PlaybackScheduler.getPreciseTime(),
           _transport: Platform.OS === 'web' ? 'tcp' : 'udp'
         });
       }
@@ -549,7 +563,6 @@ export default function Dashboard() {
           if (SocketEngine.isConnected()) {
             SocketEngine.send({
               type: 'ping',
-              t1: PlaybackScheduler.getPreciseTime(),
               _transport: Platform.OS === 'web' ? 'tcp' : 'udp'
             });
           }
@@ -585,12 +598,11 @@ export default function Dashboard() {
               setActiveCount(activeReceiversRef.current.size);
             }
           }
-          const t2 = PlaybackScheduler.getPreciseTime();
+          const t2 = data.rxTime || PlaybackScheduler.getPreciseTime();
           SocketEngine.send({
             type: 'pong',
             t1: data.t1,
             t2: t2,
-            t4: PlaybackScheduler.getPreciseTime(),
             receiverId: receiverId,
             _transport: data._transport
           });
@@ -601,7 +613,11 @@ export default function Dashboard() {
       case 'pong': {
         // Receiver receives pong, calculate offset & network stats
         if (role === 'receiver') {
-          const t3 = PlaybackScheduler.getPreciseTime();
+          // Reject NTP pong responses intended for other receivers
+          if (data.receiverId && data.receiverId !== SocketEngine.clientId) {
+            break;
+          }
+          const t3 = data.rxTime || PlaybackScheduler.getPreciseTime();
           const { rtt: currentRtt, offset: currentOffset, jitter: currentJitter } = 
             PlaybackScheduler.addSyncSample(data.t1, data.t2, data.t4, t3);
           
@@ -689,7 +705,22 @@ export default function Dashboard() {
               nativeAudioPathRef.current = tempPath;
               updateFileName(data.fileName);
               addLog('[Receiver] Native audio asset preloaded successfully and ready.');
-              
+
+              // Immediate background pre-priming to warm up Android audio driver
+              try {
+                sound.setVolume(0.0);
+                sound.play(() => {});
+                setTimeout(() => {
+                  try {
+                    sound.stop();
+                    sound.setVolume(1.0);
+                    addLog('[Receiver Warmup] Immediate driver pre-priming completed.');
+                  } catch (_) {}
+                }, 100);
+              } catch (e) {
+                console.warn('Immediate pre-priming failed on receiver:', e);
+              }
+
               // Phase 1 Complete: send TCP signal client-ready
               SocketEngine.send({
                 type: 'client-ready',
@@ -697,7 +728,7 @@ export default function Dashboard() {
                 syncLocked: false,
                 preloaded: true
               });
-              
+
               // Phase 2: Start Pristine Calibration Sequence
               startCalibrationSequence(data.fileName);
             });
@@ -886,13 +917,13 @@ export default function Dashboard() {
               nativeSoundRef.current.setVolume(0.0);
               nativeSoundRef.current.play(() => {});
               
-              // Pause after 50ms to allow audio driver buffer initialization to complete
+              // Stop after 50ms to allow audio driver buffer initialization to complete and reset playhead to 0
               setTimeout(() => {
                 try {
-                  nativeSoundRef.current.pause();
-                  addLog('[Driver Warmup] Driver warmed up and paused successfully.');
+                  nativeSoundRef.current.stop();
+                  addLog('[Driver Warmup] Driver warmed up and stopped (playhead reset) successfully.');
                 } catch (e) {
-                  console.warn('Pre-priming pause failed:', e);
+                  console.warn('Pre-priming stop failed:', e);
                 }
               }, 50);
             } catch (err) {

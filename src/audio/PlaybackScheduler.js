@@ -9,6 +9,10 @@
  * 4. Look-ahead audio chunk queueing.
  */
 
+const globalTimeOrigin = typeof performance !== 'undefined' && typeof performance.now === 'function'
+  ? Date.now() - performance.now()
+  : 0;
+
 class PlaybackScheduler {
   constructor() {
     // Clock Sync States
@@ -20,10 +24,13 @@ class PlaybackScheduler {
   }
 
   /**
-   * Return absolute Unix Epoch millisecond timestamp using Date.now().
+   * Return absolute Unix Epoch millisecond timestamp using high-resolution performance clock if available.
    * @returns {number} Timestamp in milliseconds
    */
   getPreciseTime() {
+    if (globalTimeOrigin) {
+      return globalTimeOrigin + performance.now();
+    }
     return Date.now();
   }
 
