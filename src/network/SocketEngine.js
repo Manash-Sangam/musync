@@ -24,6 +24,7 @@ class SocketEngine {
     this.hostIp = null;
     this.receiverAddresses = new Set();
     this.clientSockets = new Set();
+    this.clientSocketsMap = new Map(); // Maps clientId -> TCP socket
     this.receiverIps = new Map(); // Maps receiverId -> remote IP for unicast routing
     this.tcpServer = null;
     this.tcpClient = null;
@@ -32,6 +33,17 @@ class SocketEngine {
     this.publishedServiceName = null;
     this.onMessageCallback = null;
     this.onDisconnectCallback = null;
+
+    // Decentralized Queue & Asset Preloading state ledgers
+    this.queue = [];
+    this.governanceMode = 'dictator'; // 'dictator' | 'democratic'
+    this.queueBroadcastTimeout = null;
+    this.trackAssets = new Map(); // hash -> { fileName, audioData }
+    this.preloadedHashes = new Set(); // hashes preloaded on this receiver
+    this.nextTrackPreloadQueried = false;
+    this.onProgressCallback = null;
+    this.isPreloading = false;
+    this.expectedBytes = 0;
   }
 
   /**
@@ -86,9 +98,32 @@ class SocketEngine {
                   if (parsed.type === 'register') {
                     socket._clientId = parsed.clientId;
                     parsed.receiverId = parsed.clientId;
+                    this.clientSocketsMap.set(parsed.clientId, socket); // Save client-to-socket map
                     console.log(`[SocketEngine] Registered client: ${parsed.clientId}`);
                   } else {
                     parsed.receiverId = socket._clientId || 'unknown';
+                  }
+
+                  // Handle Host queue governance & look-ahead file requests
+                  if (this.role === 'host') {
+                    if (parsed.type === 'QUEUE_ADD_REQUEST') {
+                      this.addTrackToQueue(parsed.track, parsed.receiverId);
+                    } else if (parsed.type === 'VOTE_TOGGLE') {
+                      this.toggleVote(parsed.trackUuid, parsed.receiverId);
+                    } else if (parsed.type === 'HAS_FILE_RESPONSE') {
+                      if (!parsed.hasFile) {
+                        const asset = this.trackAssets.get(parsed.hash);
+                        if (asset) {
+                          console.log(`[SocketEngine] Receiver ${parsed.receiverId} lacks next asset ${parsed.hash}. Streaming background preload...`);
+                          this.sendToClient(parsed.receiverId, {
+                            type: 'preload-audio',
+                            fileName: asset.fileName,
+                            audioData: asset.audioData,
+                            hash: parsed.hash
+                          });
+                        }
+                      }
+                    }
                   }
 
                   if (this.onMessageCallback) {
@@ -105,11 +140,29 @@ class SocketEngine {
           socket.on('close', () => {
             console.log(`[SocketEngine] Connection closed for receiver: ${socket._clientId || 'unknown'}`);
             this.clientSockets.delete(socket);
+            if (socket._clientId) {
+              this.clientSocketsMap.delete(socket._clientId);
+              if (this.onMessageCallback) {
+                this.onMessageCallback({
+                  type: 'client-disconnect',
+                  receiverId: socket._clientId
+                });
+              }
+            }
           });
 
           socket.on('error', (err) => {
             console.error('[SocketEngine] Client TCP connection error:', err);
             this.clientSockets.delete(socket);
+            if (socket._clientId) {
+              this.clientSocketsMap.delete(socket._clientId);
+              if (this.onMessageCallback) {
+                this.onMessageCallback({
+                  type: 'client-disconnect',
+                  receiverId: socket._clientId
+                });
+              }
+            }
           });
         });
 
@@ -209,6 +262,14 @@ class SocketEngine {
         let dataBuffer = '';
         this.tcpClient.on('data', (chunk) => {
           dataBuffer += chunk.toString();
+          
+          if (this.isPreloading && this.expectedBytes > 0) {
+            const progress = Math.min(dataBuffer.length / this.expectedBytes, 0.99);
+            if (this.onProgressCallback) {
+              this.onProgressCallback(progress);
+            }
+          }
+
           let index = dataBuffer.indexOf('\n');
           while (index !== -1) {
             const msg = dataBuffer.substring(0, index).trim();
@@ -217,6 +278,23 @@ class SocketEngine {
               try {
                 const parsed = JSON.parse(msg);
                 parsed._transport = 'tcp';
+                
+                // Track preloading transition
+                if (this.role === 'receiver') {
+                  if (parsed.type === 'preload-start') {
+                    this.expectedBytes = parsed.totalBytes;
+                    this.isPreloading = true;
+                  } else if (parsed.type === 'preload-audio') {
+                    this.isPreloading = false;
+                    this.expectedBytes = 0;
+                  }
+                }
+
+                // Handle look-ahead check query on Receiver
+                if (this.role === 'receiver' && parsed.type === 'HAS_FILE_QUERY') {
+                  this.checkAndRespondHasFile(parsed.hash);
+                }
+
                 if (this.onMessageCallback) {
                   this.onMessageCallback(parsed);
                 }
@@ -418,6 +496,17 @@ class SocketEngine {
 
     this.receiverAddresses = new Set();
     this.receiverIps = new Map();
+    this.clientSocketsMap.clear();
+    this.queue = [];
+    this.trackAssets.clear();
+    this.preloadedHashes.clear();
+    this.nextTrackPreloadQueried = false;
+    this.isPreloading = false;
+    this.expectedBytes = 0;
+    if (this.queueBroadcastTimeout) {
+      clearTimeout(this.queueBroadcastTimeout);
+      this.queueBroadcastTimeout = null;
+    }
     this.hostIp = null;
     this.role = 'unknown';
   }
@@ -485,6 +574,125 @@ class SocketEngine {
     } catch (e) {
       console.warn('[SocketEngine] Error stopping Zeroconf discovery:', e);
     }
+  }
+
+  // --- Queue State & Look-Ahead Preloading API ---
+
+  registerTrackAsset(hash, fileName, audioData) {
+    this.trackAssets.set(hash, { fileName, audioData });
+    console.log(`[SocketEngine] Track registered on Host under hash ${hash}`);
+  }
+
+  registerPreloadedHash(hash) {
+    this.preloadedHashes.add(hash);
+    console.log(`[SocketEngine] Hash ${hash} preloaded locally.`);
+  }
+
+  setGovernanceMode(mode) {
+    this.governanceMode = mode;
+    this.broadcastQueueDebounced();
+    console.log(`[SocketEngine] Governance mode updated to: ${mode}`);
+  }
+
+  addTrackToQueue(track, requesterId) {
+    const trackUuid = `track_${Math.random().toString(36).substring(2, 7)}`;
+    const newTrack = {
+      uuid: trackUuid,
+      title: track.title,
+      artist: track.artist || 'Unknown Artist',
+      hash: track.hash,
+      votes: new Set([requesterId || this.clientId]),
+      requesterIdentity: track.requesterIdentity
+    };
+    this.queue.push(newTrack);
+    this.sortQueue();
+    this.broadcastQueueDebounced();
+    console.log(`[SocketEngine] Track "${track.title}" added to queue by client ${requesterId || this.clientId}`);
+    return trackUuid;
+  }
+
+  toggleVote(trackUuid, receiverId) {
+    const track = this.queue.find(t => t.uuid === trackUuid);
+    if (!track) return;
+    
+    if (track.votes.has(receiverId)) {
+      track.votes.delete(receiverId);
+      console.log(`[SocketEngine] Client ${receiverId} removed vote for track ${trackUuid}`);
+    } else {
+      track.votes.add(receiverId);
+      console.log(`[SocketEngine] Client ${receiverId} added vote for track ${trackUuid}`);
+    }
+    this.sortQueue();
+    this.broadcastQueueDebounced();
+  }
+
+  sortQueue() {
+    if (this.queue.length <= 1) return;
+    const playing = this.queue[0];
+    const remaining = this.queue.slice(1);
+    remaining.sort((a, b) => {
+      if (b.votes.size !== a.votes.size) {
+        return b.votes.size - a.votes.size;
+      }
+      return 0; // Stable sort
+    });
+    this.queue = [playing, ...remaining];
+  }
+
+  broadcastQueueDebounced() {
+    if (this.queueBroadcastTimeout) {
+      clearTimeout(this.queueBroadcastTimeout);
+    }
+    this.queueBroadcastTimeout = setTimeout(() => {
+      const serializedQueue = this.queue.map(t => ({
+        ...t,
+        votes: Array.from(t.votes)
+      }));
+      this.send({
+        type: 'QUEUE_UPDATE',
+        queue: serializedQueue,
+        governanceMode: this.governanceMode
+      });
+    }, 250);
+  }
+
+  sendToClient(clientId, payload) {
+    const socket = this.clientSocketsMap.get(clientId);
+    if (socket) {
+      try {
+        const msg = JSON.stringify(payload) + '\n';
+        socket.write(msg);
+        return true;
+      } catch (err) {
+        console.error(`[SocketEngine] Unicast TCP write to client ${clientId} failed:`, err);
+      }
+    }
+    return false;
+  }
+
+  checkAndRespondHasFile(hash) {
+    const hasFile = this.preloadedHashes.has(hash);
+    console.log(`[SocketEngine] Lacks file for hash ${hash}? Answer: ${!hasFile}`);
+    this.send({
+      type: 'HAS_FILE_RESPONSE',
+      hash: hash,
+      hasFile: hasFile
+    });
+  }
+
+  queryNextTrackPreload() {
+    if (this.role !== 'host') return;
+    if (this.queue.length <= 1) return; // No next track
+    
+    if (this.nextTrackPreloadQueried) return;
+    this.nextTrackPreloadQueried = true;
+    
+    const nextTrack = this.queue[1];
+    console.log(`[SocketEngine] Playhead crossed 75%. Querying peers for next track: "${nextTrack.title}" (${nextTrack.hash})`);
+    this.send({
+      type: 'HAS_FILE_QUERY',
+      hash: nextTrack.hash
+    });
   }
 }
 
